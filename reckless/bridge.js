@@ -5,6 +5,7 @@ const os = require('os');
 
 const PORT = 9001;
 const ENGINE_PATH = path.join(__dirname, 'stockfish-bin');
+const SYZYGY_PATH = path.join(__dirname, '..', 'syzygy');
 const NUM_THREADS = Math.max(2, os.cpus().length);
 const HASH_MB = 4096; // 4GB server-side hash (unlike browser, we have RAM)
 
@@ -27,6 +28,7 @@ wss.on('connection', (ws) => {
         `setoption name Threads value ${NUM_THREADS}`,
         `setoption name Hash value ${HASH_MB}`,
         'setoption name Move Overhead value 10',
+        `setoption name SyzygyPath value ${SYZYGY_PATH}`,
         'setoption name UCI_ShowWDL value true'  // Show Win/Draw/Loss probabilities in output
     ];
     for (const cfg of startupConfig) {

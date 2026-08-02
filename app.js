@@ -1533,6 +1533,199 @@ class ChessGame {
         return { safe: true };
     }
 
+    /** Start Stockfish-style PV pondering — extract the principal variation from a single deep search.
+     *  Instead of querying the engine 8 times (4 levels × 2 queries), we query ONCE with go movetime
+     *  and extract the PV line from Stockfish's info output. This gives us 6-15 moves of predicted play,
+     *  exactly what Stockfish's search tree produces internally. */
+    _startPonder() {
+        if (!this.recklessEngine || this.gameOver || this.isOnlineGame) return;
+        this._ponderChain = [];
+        this._ponderStartFen = this.chess.fen();
+        this._ponderActive = true;
+        this._ponderPv = [];
+        this._ponderBestLine = [];
+        console.log('🧠 ════════════════════════════════════════════════');
+        console.log('🧠  PV PONDERING — extracting Stockfish search tree');
+        console.log('🧠 ════════════════════════════════════════════════');
+
+        // Run PV extraction in background (non-blocking, returns immediately)
+        this._extractPV().catch(e => {
+            if (!this._ponderActive) return;
+            console.warn('🧠 PV pondering interrupted:', e.message.slice(0, 60));
+        });
+    }
+
+    /** Extract the PV (principal variation) from Stockfish's search — this is the predicted best line
+     *  for BOTH sides, exactly what Stockfish's alpha-beta search tree produces. */
+    async _extractPV() {
+        const fen = this._ponderStartFen;
+        if (!this._ponderActive) return;
+
+        // Query the analysis engine once with 6 seconds — Stockfish will output info lines
+        // containing "pv e2e4 e7e5 g1f3 b8c6 ..." which is the predicted best play
+        const result = await this._queryEngineWithPV(this.recklessEngine, fen, 'PV Ponder', 6000);
+        if (!this._ponderActive || !result.pv || result.pv.length < 2) return;
+
+        this._ponderPv = result.pv;
+        const pv = result.pv;
+
+        // Parse the PV into alternating opponent/bot moves
+        // PV[0] = bot's best move (Stockfish's response to the current position)
+        // PV[1] = predicted opponent response
+        // PV[2] = bot's follow-up
+        // etc.
+        const chain = [];
+        let currentFen = fen;
+        let isBotTurn = true; // It's the bot's turn to move (we're pondering after bot moved)
+
+        for (let i = 0; i < pv.length; i++) {
+            const move = pv[i];
+            if (!this._ponderActive) return;
+
+            const board = new Chess(currentFen);
+            try {
+                board.move({ from: move.substring(0, 2), to: move.substring(2, 4), promotion: move.length > 4 ? move[4] : 'q' });
+            } catch (e) { break; }
+
+            const type = isBotTurn ? 'bot' : 'opponent';
+            const score = isBotTurn ? result.score : 0;
+            const scoreDisplay = isBotTurn ? result.scoreDisplay : '—';
+            chain.push({ level: Math.floor(i / 2), type, fen: currentFen, move, score, scoreDisplay });
+            this._ponderChain = chain;
+
+            currentFen = board.fen();
+            isBotTurn = !isBotTurn;
+        }
+
+        // Store the full predicted line for fast lookup when player moves
+        this._ponderBestLine = chain;
+        console.log(`🧠 ════════════════════════════════════════════════`);
+        console.log(`🧠  PV PONDERED: ${pv.length} moves deep (${pv.join(' → ')})`);
+        console.log(`🧠 ════════════════════════════════════════════════`);
+    }
+
+    /** Stop pondering immediately — kills the background search so the engine is free for council.
+     *  Returns the PV tree for the player's actual move if it was predicted. */
+    _stopPonder(playerMoveUCI) {
+        this._ponderActive = false;
+        // Stop the engine's search immediately so it's free for council queries
+        try { this.recklessEngine.postMessage('stop'); } catch (e) {}
+        const chain = this._ponderChain || [];
+        const pv = this._ponderPv || [];
+        this._ponderChain = null;
+        this._ponderPv = null;
+        this._ponderStartFen = null;
+        this._ponderBestLine = null;
+
+        if (chain.length === 0) {
+            console.log('🧠 No pondering chain available');
+            return null;
+        }
+
+        // Find the player's move in the PV tree — if it matches a predicted opponent move,
+        // the bot's response is already computed at the next index
+        let matchedIndex = -1;
+        if (playerMoveUCI && pv.length > 0) {
+            // The PV alternates: bot, opponent, bot, opponent, ...
+            // Player's move should match an opponent move (even indices in the PV from bot's perspective)
+            // In the PV: pv[0]=bot, pv[1]=opponent, pv[2]=bot, pv[3]=opponent, ...
+            // Player's move should match pv[1], pv[3], pv[5], etc.
+            for (let i = 1; i < pv.length; i += 2) {
+                if (pv[i] === playerMoveUCI) {
+                    matchedIndex = i;
+                    break;
+                }
+            }
+        }
+
+        if (matchedIndex >= 0 && matchedIndex + 1 < pv.length) {
+            // Player's move matched the PV! We have the bot's response pre-computed
+            const botResponse = pv[matchedIndex + 1];
+            const botIndex = chain.findIndex(c => c.type === 'bot' && c.move === botResponse);
+            const botScore = botIndex >= 0 ? chain[botIndex].score : 0;
+            const botScoreDisplay = botIndex >= 0 ? chain[botIndex].scoreDisplay : '0.0';
+            console.log(`🧠 🎯 PV MATCH! Player played ${playerMoveUCI} → predicted bot response: ${botResponse} (${botScoreDisplay})`);
+            console.log(`🧠    Remaining PV: ${pv.slice(matchedIndex + 1).join(' → ')}`);
+            return { matched: true, botResponse, botScore, botScoreDisplay, pvRemaining: pv.slice(matchedIndex + 1) };
+        }
+
+        if (playerMoveUCI) {
+            console.log(`🧠 Player played ${playerMoveUCI} — not in PV tree (expected ${pv[1] || '?'})`);
+        }
+
+        return { matched: false, pv };
+    }
+
+    /** Detect closed/blockaded positions — pawn walls, locked chains, fortress patterns.
+     *  These are exactly where Stockfish's NNUE tends to be overconfident about its eval,
+     *  because long-term plans matter more than immediate tactics. */
+    _isClosedPosition(fen) {
+        const board = new Chess(fen);
+        const moves = board.moves();
+        const moveCount = moves.length;
+        const captureMoves = moves.filter(m => m.includes('x')).length;
+        const pawns = (fen.split(' ')[0].match(/[pP]/g) || []).length;
+        if (pawns < 8) return false; // open endgame — alpha-beta engines are reliable
+
+        // Few captures + low mobility = closed position
+        if (captureMoves <= 2 && moveCount < 28) return true;
+
+        // Count pawns blocked directly by enemy pawns (locked chains)
+        let blockedPawns = 0;
+        const grid = board.board();
+        for (let r = 0; r < 8; r++) {
+            for (let c = 0; c < 8; c++) {
+                const p = grid[r][c];
+                if (p && p.type === 'p') {
+                    const dir = p.color === 'w' ? -1 : 1;
+                    const frontRow = grid[r + dir];
+                    if (frontRow) {
+                        const front = frontRow[c];
+                        if (front && front.color !== p.color) blockedPawns++;
+                    }
+                }
+            }
+        }
+        if (blockedPawns >= 4) return true;
+
+        // No captures at all + pawns still mostly on original files = locked structure
+        if (captureMoves === 0 && moveCount <= 32) return true;
+
+        return false;
+    }
+
+    /** Assess position complexity to determine how much time the council needs */
+    _assessComplexity(fen) {
+        const board = new Chess(fen);
+        const moves = board.moves();
+        const moveCount = moves.length;
+        const inCheck = board.isCheck();
+        const captures = moves.filter(m => m.includes('x')).length;
+        const checks = moves.filter(m => m.includes('+')).length;
+        const pieceCount = (fen.split(' ')[0].match(/[pnbrqk]/gi) || []).length;
+        const gameMoves = this.chess ? this.chess.history().length : 0;
+
+        let complexity = 0;
+        if (moveCount > 40) complexity += 3;
+        else if (moveCount > 25) complexity += 1;
+        else if (moveCount < 10) complexity -= 1;
+        if (inCheck) complexity += 3;
+        if (captures > 4) complexity += 2;
+        if (checks > 2) complexity += 2;
+        if (pieceCount <= 10) complexity += 2;
+        if (pieceCount <= 6) complexity += 3;
+
+        let baseMs;
+        if (complexity >= 5)      baseMs = 12000;
+        else if (complexity >= 3) baseMs = 8000;
+        else if (complexity <= 0) baseMs = 3000;
+        else                      baseMs = 5000;
+
+        if (gameMoves < 12) baseMs = Math.max(3000, Math.round(baseMs * 0.5));
+
+        return { complexity, baseMs, moveCount, inCheck, pieceCount };
+    }
+
     /** Describe an engine's move in human terms for console logging */
     _describeEngineThought(fen, move, score, scoreDisplay) {
         if (!move) return '';
@@ -1736,10 +1929,16 @@ class ChessGame {
         console.log(`📌 Position: ${fen}`);
 
         const engines = [
-            { engine: this.recklessEngine,  name: 'Server Stockfish 18', weight: 2, icon: '🖥️', searchMs: 5000 },
-            { engine: this.stockfish,       name: 'Reckless v0.9.0',    weight: 2, icon: '⚡',  searchMs: 5000 },
-            { engine: this.lczero,          name: 'LCZero',             weight: 2, icon: '🌐',  searchMs: 5000 }
+            { engine: this.recklessEngine,  name: 'Server Stockfish 18', weight: 2, icon: '🖥️', searchMs: 0 },
+            { engine: this.stockfish,       name: 'Reckless v0.9.0',    weight: 2, icon: '⚡',  searchMs: 0 },
+            { engine: this.lczero,          name: 'LCZero',             weight: 2, icon: '🌐',  searchMs: 0 }
         ];
+
+        // Adaptive time: assess complexity and scale search time accordingly
+        const posInfo = this._assessComplexity(fen);
+        const baseMs = posInfo.baseMs;
+        for (const e of engines) e.searchMs = baseMs;
+        console.log(`⏱️  Adaptive time: ${baseMs}ms/move (complexity=${posInfo.complexity}, pieces=${posInfo.pieceCount}, inCheck=${posInfo.inCheck})`);
 
         // Filter out unavailable engines
         const available = engines.filter(e => e.engine);
@@ -1859,6 +2058,38 @@ class ChessGame {
             console.log(`   ${move}: ${weight} votes${marker}`);
         }
 
+        // 🧊 Anti-Stockfish override: closed positions (pawn walls, blockades, fortresses)
+        // are where alpha-beta + NNUE misevaluates long-term plans — Stockfish's eval says
+        // +1.5 in positions that are actually dead draws, and vice versa. LCZero's MCTS
+        // sees through pawn chains. When the alpha-beta engines confidently agree on a
+        // DIFFERENT move in a closed position, trust the MCTS perspective.
+        const antiSFResult = this._councilResults.find(r => r.name === 'LCZero' && r.move);
+        if (antiSFResult && topMove !== antiSFResult.move) {
+            const abEngines = this._councilResults.filter(r => r.name !== 'LCZero' && r.move);
+            const abAllSame = abEngines.length > 0 && abEngines.every(r => r.move === abEngines[0].move);
+            const abAllDifferent = abEngines.length > 0 && abEngines.every(r => r.move !== antiSFResult.move);
+            const notLosing = antiSFResult.score > -150; // LCZero doesn't think position is lost
+
+            if (abAllSame && abAllDifferent && notLosing && this._isClosedPosition(fen)) {
+                // Alpha-beta engines confidently agree on a different move in a closed position
+                // → NNUE overconfidence. LCZero's long-term evaluation wins.
+                console.log(`🧊 ════════════════════════════════════════════`);
+                console.log(`🧊  ANTI-STOCKFISH OVERRIDE — closed position detected!`);
+                console.log(`🧊  Alpha-beta engines agree on ${abEngines[0].move} (${abEngines[0].scoreDisplay})`);
+                console.log(`🧊  LCZero's MCTS sees ${antiSFResult.move} (${antiSFResult.scoreDisplay}) — long-term plan`);
+                console.log(`🧊  Overriding to MCTS perspective (NNUE is overconfident in blockades)`);
+                console.log(`🧊 ════════════════════════════════════════════`);
+                topMove = antiSFResult.move;
+                topWeight = (voteTally[antiSFResult.move] || 0) + 2; // override boost for display
+            } else if (abAllDifferent && notLosing && this._isClosedPosition(fen)) {
+                // Softer version: alpha-beta engines disagree with each other in a closed
+                // position — LCZero's MCTS breaks the tie with its long-term plan.
+                console.log(`🧊 Closed position tie-break: alpha-beta engines split, trusting LCZero (${antiSFResult.move})`);
+                topMove = antiSFResult.move;
+                topWeight = (voteTally[antiSFResult.move] || 0) + 1;
+            }
+        }
+
         // Verify the winning move isn't a blunder using tactical alarm
         if (this.recklessEngine && topMove && this._councilResults.some(r => r.move === topMove && r.score > -200)) {
             // Pass the engines' score for this move so draw-detection can tell
@@ -1952,6 +2183,59 @@ class ChessGame {
             };
             engine.addEventListener('message', listener);
             // ucinewgame clears stale hash state between positions (avoids search pollution)
+            engine.postMessage('ucinewgame');
+            engine.postMessage(`position fen ${fen}`);
+            engine.postMessage(`go movetime ${movetime}`);
+        });
+    }
+
+    /** Query engine with PV extraction — returns best move, score, AND full principal variation line.
+     *  The PV is Stockfish's own predicted sequence of moves (both sides), extracted from the info output.
+     *  This is exactly what Stockfish's search tree produces internally — we just read it. */
+    _queryEngineWithPV(engine, fen, label, movetime) {
+        if (movetime === undefined) movetime = 5000;
+        return new Promise((resolve) => {
+            let bestScore = 0, bestMove = null, scoreDisplay = '0.0', pv = '';
+            const timeout = setTimeout(() => {
+                engine.removeEventListener('message', listener);
+                resolve({ move: bestMove, score: bestScore, scoreDisplay, pv });
+            }, movetime + 1000);
+
+            const listener = (event) => {
+                const msg = event.data;
+                const cpMatch = msg.match(/score cp (-?\d+)/);
+                const mateMatch = msg.match(/score mate (-?\d+)/);
+                if (cpMatch) {
+                    bestScore = parseInt(cpMatch[1]);
+                    scoreDisplay = (bestScore / 100).toFixed(1);
+                }
+                if (mateMatch) {
+                    const mateIn = parseInt(mateMatch[1]);
+                    bestScore = mateIn > 0 ? 10000 : -10000;
+                    scoreDisplay = 'M' + mateIn;
+                }
+                // Extract the PV (principal variation) — Stockfish's predicted best line
+                // Format: "info depth 28 ... pv e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 ..."
+                const pvMatch = msg.match(/info.*\bdepth\s+\d+.*\bpv\s+(.+?)(?:$|\binfo\b)/);
+                if (pvMatch) {
+                    pv = pvMatch[1].trim();
+                } else {
+                    // Fallback: simpler regex for the last "info ... pv ..." line
+                    const simplePv = msg.match(/\bpv\s+((?:[a-h][1-8][a-h][1-8][nbrq]?\s+)+[a-h][1-8][a-h][1-8][nbrq]?)/);
+                    if (simplePv) pv = simplePv[1].trim();
+                }
+                const bestMoveMatch = msg.match(/^bestmove\s+(\S+)/);
+                if (bestMoveMatch && bestMoveMatch[1] !== '(none)') {
+                    clearTimeout(timeout);
+                    engine.removeEventListener('message', listener);
+                    bestMove = bestMoveMatch[1];
+                    const pvMoves = pv.split(/\s+/).filter(s => s.length >= 4);
+                    const pvStr = pvMoves.length > 0 ? pvMoves.slice(0, 12).join(' → ') : 'none';
+                    console.log(`🔮 ${label} → ${bestMove} (${scoreDisplay}) PV[${pvMoves.length}]: ${pvStr}`);
+                    resolve({ move: bestMove, score: bestScore, scoreDisplay, pv: pvMoves });
+                }
+            };
+            engine.addEventListener('message', listener);
             engine.postMessage('ucinewgame');
             engine.postMessage(`position fen ${fen}`);
             engine.postMessage(`go movetime ${movetime}`);
@@ -4260,6 +4544,29 @@ class ChessGame {
         
         // Grandmaster Council Mode: query all engines and vote
         if (this.councilMode && (this.selectedBot === 'god' || this.selectedBot === 'mrstong')) {
+            // Get player's last move in UCI format for pondering match
+            const lastVerbose = this.moveHistory.length > 0 ? this.moveHistory[this.moveHistory.length - 1].move : null;
+            const playerUCI = lastVerbose ? lastVerbose.from + lastVerbose.to + (lastVerbose.promotion || '') : null;
+
+            // Stop pondering — check if the player's move was in the PV tree
+            const ponderResult = this._stopPonder(playerUCI);
+
+            // If the player's move was predicted by Stockfish's PV, we already know the best response
+            if (ponderResult && ponderResult.matched) {
+                console.log(`🧠 🏛️  COUNCIL BYPASS — PV predicted the player's move! Using pre-computed response.`);
+                this.statusDisplay.textContent = 'Grandmaster Council (PV predicted)';
+                this.showCouncilPanel('thinking');
+
+                // Apply the pre-computed bot response directly — no need to query all engines
+                const botResponse = ponderResult.botResponse;
+                this._executeBotMove(
+                    botResponse.substring(0, 2),
+                    botResponse.substring(2, 4),
+                    botResponse.length > 4 ? botResponse[4] : 'q'
+                );
+                return;
+            }
+
             this.statusDisplay.textContent = 'Grandmaster Council deliberating...';
             this.showCouncilPanel('thinking');
             try {
@@ -4416,6 +4723,11 @@ class ChessGame {
             }
 
             this.switchTurn();
+
+            // Start pondering — analysis engine thinks while the player thinks
+            if (this.councilMode) {
+                this._startPonder();
+            }
 
             if (this.selectedBot === 'god' && Math.random() < 0.25) {
                 setTimeout(() => {

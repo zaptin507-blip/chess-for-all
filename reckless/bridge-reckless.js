@@ -5,6 +5,7 @@ const os = require('os');
 
 const PORT = 9002;
 const ENGINE_PATH = path.join(__dirname, 'reckless');
+const SYZYGY_PATH = path.join(__dirname, '..', 'syzygy');
 const NUM_THREADS = Math.max(2, os.cpus().length);
 const HASH_MB = 4096;
 
@@ -26,7 +27,8 @@ wss.on('connection', (ws) => {
     const startupConfig = [
         `setoption name Threads value ${NUM_THREADS}`,
         `setoption name Hash value ${HASH_MB}`,
-        'setoption name MoveOverhead value 10'
+        'setoption name MoveOverhead value 10',
+        `setoption name SyzygyPath value ${SYZYGY_PATH}`
     ];
     for (const cfg of startupConfig) {
         engine.stdin.write(cfg + '\n');

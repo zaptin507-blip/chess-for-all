@@ -6,6 +6,7 @@ const os = require('os');
 const PORT = 9003;
 const ENGINE_PATH = path.join(__dirname, '..', 'lc0', 'lc0-bin');
 const WEIGHTS_PATH = path.join(__dirname, '..', 'lc0', 'weights_320b_32195.dat.gz');
+const SYZYGY_PATH = path.join(__dirname, '..', 'syzygy');
 const NUM_THREADS = Math.max(2, os.cpus().length);
 
 const wss = new WebSocketServer({ port: PORT });
@@ -35,7 +36,8 @@ wss.on('connection', (ws) => {
         `setoption name MaxPrefetch value 32`,
         `setoption name Threads value ${NUM_THREADS}`,
         `setoption name CPuct value 2.0`,
-        `setoption name ScoreType value centipawn`
+        `setoption name ScoreType value centipawn`,
+        `setoption name SyzygyPath value ${SYZYGY_PATH}`
     ];
     for (const cfg of startupConfig) {
         engine.stdin.write(cfg + '\n');
