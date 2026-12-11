@@ -10906,8 +10906,12 @@ window.addEventListener('load', () => {
         // Check for Tester reminder (monthly, only for returning players)
         chessGame.checkTesterReminder();
         
+        const bootSplash = document.getElementById('bootSplash');
+        if (bootSplash) bootSplash.remove();
 
     } catch (error) {
+        const bootSplash = document.getElementById('bootSplash');
+        if (bootSplash) bootSplash.remove();
         console.error('⚠️ Chess game initialization warning:', error);
         // Only show alert for critical errors that prevent the game from working
         if (error.message && error.message.includes('Critical')) {
