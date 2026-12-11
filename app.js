@@ -1224,9 +1224,10 @@ class ChessGame {
                 rawEngine = await window.Stockfish();
                 const engine = new NNUEWorkerAdapter(rawEngine);
 
-                // Proper UCI handshake: wait for uciok before sending options
+                // First load compiles a 12.8 MB WASM module over the network;
+                // 8 s was too tight on cold cache and caused a needless fallback.
                 engine.postMessage('uci');
-                await this._waitForUciMessage(engine, msg => msg === 'uciok', 8000);
+                await this._waitForUciMessage(engine, msg => msg === 'uciok', 20000);
 
                 // Max-strength configuration for NNUE Stockfish
                 engine.postMessage(`setoption name Threads value ${numThreads}`);
@@ -1234,7 +1235,7 @@ class ChessGame {
                 engine.postMessage('setoption name Move Overhead value 10');
                 engine.postMessage(`setoption name Contempt value ${this.contemptValue}`);
                 engine.postMessage('isready');
-                await this._waitForUciMessage(engine, msg => msg === 'readyok', 8000);
+                await this._waitForUciMessage(engine, msg => msg === 'readyok', 20000);
 
                 console.log(`✅ NNUE Stockfish initialized (Threads=${numThreads}, Hash=${hashMB}MB, Overhead=10ms, Contempt=${this.contemptValue})`);
                 return engine;
@@ -1248,10 +1249,10 @@ class ChessGame {
         try {
             const stockfish = new Worker('stockfish.js');
             stockfish.postMessage('uci');
-            await this._waitForUciMessage(stockfish, msg => msg === 'uciok', 8000);
+            await this._waitForUciMessage(stockfish, msg => msg === 'uciok', 15000);
             stockfish.postMessage(`setoption name Hash value ${hashMB}`);
             stockfish.postMessage('isready');
-            await this._waitForUciMessage(stockfish, msg => msg === 'readyok', 8000);
+            await this._waitForUciMessage(stockfish, msg => msg === 'readyok', 15000);
             console.log(`✅ Classic Stockfish initialized (Hash=${hashMB}MB)`);
             return stockfish;
         } catch (error) {
@@ -2217,16 +2218,16 @@ class ChessGame {
                 rawEngine = await window.Stockfish();
                 const engine = new NNUEWorkerAdapter(rawEngine);
 
-                // Proper UCI handshake
+                // Cold-start WASM compile can exceed 8 s on the first visit
                 engine.postMessage('uci');
-                await this._waitForUciMessage(engine, msg => msg === 'uciok', 8000);
+                await this._waitForUciMessage(engine, msg => msg === 'uciok', 20000);
 
                 // Full-strength analysis config (no Skill Level limiting)
                 engine.postMessage(`setoption name Threads value ${numThreads}`);
                 engine.postMessage(`setoption name Hash value ${hashMB}`);
                 engine.postMessage('setoption name Move Overhead value 10');
                 engine.postMessage('isready');
-                await this._waitForUciMessage(engine, msg => msg === 'readyok', 8000);
+                await this._waitForUciMessage(engine, msg => msg === 'readyok', 20000);
 
                 console.log(`✅ NNUE analysis engine initialized (Threads=${numThreads}, Hash=${hashMB}MB, Overhead=10ms)`);
                 return engine;
@@ -2239,10 +2240,10 @@ class ChessGame {
         try {
             const analysisEngine = new Worker('stockfish.js');
             analysisEngine.postMessage('uci');
-            await this._waitForUciMessage(analysisEngine, msg => msg === 'uciok', 8000);
+            await this._waitForUciMessage(analysisEngine, msg => msg === 'uciok', 15000);
             analysisEngine.postMessage(`setoption name Hash value ${hashMB}`);
             analysisEngine.postMessage('isready');
-            await this._waitForUciMessage(analysisEngine, msg => msg === 'readyok', 8000);
+            await this._waitForUciMessage(analysisEngine, msg => msg === 'readyok', 15000);
             console.log(`✅ Classic analysis engine initialized (Hash=${hashMB}MB)`);
             return analysisEngine;
         } catch (error) {
