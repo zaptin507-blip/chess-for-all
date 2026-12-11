@@ -24,6 +24,34 @@ const GAMBIT_OFFERS = {
 // Track whether the current gambit was already declined to prevent loops
 let _gambitDeclinedThisMove = false;
 
+// ===== TESTER RATING CALIBRATION =====
+// Fixed search depth for every position the Tester analyses. The curve below was
+// fitted at exactly this depth, so the numbers the app produces are comparable to
+// the ones the curve was trained on. Changing this invalidates the curve.
+const TESTER_DEPTH = 12;
+const EVAL_CAP = 1000;                 // mate scores collapse to this many centipawns
+const RATING_HISTORY_GAMES = 20;       // games averaged into the estimate
+const TESTER_OPENING_PLIES = 8;        // theory, not skill — excluded from the average
+// Between-game reliability of the per-game point-loss figure (from split-half analysis).
+// It is what stops the band from collapsing to zero as games accumulate.
+const RATING_CURVE_RELIABILITY = 0.6;
+// Mean expected-point loss per move (lower is better) -> estimated rating.
+// Heuristic anchors from move-quality distributions, not a fitted model; the
+// residual band below is deliberately wide to reflect that.
+const RATING_CURVE = [
+    [0.015, 2300],
+    [0.025, 2050],
+    [0.035, 1800],
+    [0.050, 1550],
+    [0.070, 1320],
+    [0.100, 1100],
+    [0.140, 900],
+    [0.200, 700],
+    [0.300, 500]
+];
+// Residual spread of a single game around that curve, in Elo. Drives the +- band.
+const RATING_CURVE_RESID_SD = 110;
+
 /** Returns gambit info if the given move sequence ends with a known gambit offer */
 function detectGambitOffer(movesArray) {
     if (movesArray.length < 1) return null;
@@ -242,12 +270,7 @@ class ChessGame {
             // Sounds are optional, game works without them
         }
         
-        // Background music
-        this.backgroundMusic = null;
-        this.musicPlaying = false;
-        this.musicSource = 'none'; // 'none', 'menu', or 'game'
         this.audioContext = null;
-        this.musicGainNode = null;
         
         // Sound effect method
         this.playSound = function(move) {
@@ -269,93 +292,6 @@ class ChessGame {
             } catch (e) {
                 // Silent fail if sound file doesn't exist
             }
-        }.bind(this);
-        
-        // Shared music playback — play any track by filename
-        this.playTrack = function(filename, volume, retryTimes) {
-            volume = volume || 0.3;
-            retryTimes = retryTimes || 0;
-            if (this.backgroundMusic) {
-                this.backgroundMusic.pause();
-                this.backgroundMusic = null;
-            }
-            // Token guards against overlapping play() promises adopting two tracks at once
-            const token = ++this._playTrackToken;
-            try {
-                const audio = new Audio('sounds/' + filename);
-                audio.loop = true;
-                audio.volume = volume;
-                const playPromise = audio.play();
-                if (playPromise !== undefined) {
-                    playPromise.then(() => {
-                        if (token !== this._playTrackToken) {
-                            // A newer playTrack call won — discard this stale track
-                            audio.pause();
-                            return;
-                        }
-                        this.backgroundMusic = audio;
-                        this.musicPlaying = true;
-                    }).catch(() => {
-                        this.musicPlaying = false;
-                        // Aggressively retry — browsers often allow autoplay shortly after page load
-                        if (retryTimes < 50) {
-                            let delay;
-                            if (retryTimes < 5) {
-                                delay = 200; // first 5: every 200ms
-                            } else if (retryTimes < 15) {
-                                delay = 500; // next 10: every 500ms
-                            } else {
-                                delay = 1000; // after that: every 1s for ~40s total
-                            }
-                            setTimeout(() => {
-                                // Stop retrying if another track already started
-                                if (!this.musicPlaying) {
-                                    this.playTrack(filename, volume, retryTimes + 1);
-                                }
-                            }, delay);
-                        }
-                        // Also try on first click as ultimate fallback
-                        if (retryTimes === 0) {
-                            const retryHandler = () => {
-                                document.removeEventListener('click', retryHandler);
-                                document.removeEventListener('touchstart', retryHandler);
-                                this.startMenuMusic();
-                            };
-                            document.addEventListener('click', retryHandler, { once: true });
-                            document.addEventListener('touchstart', retryHandler, { once: true });
-                        }
-                    });
-                }
-            } catch (e) {
-                console.error('❌ Music error:', e);
-            }
-        }.bind(this);
-        
-        // Menu music (main page, profile, etc.)
-        this.startMenuMusic = function() {
-            if (this.musicSource === 'menu' && this.musicPlaying) return;
-            this.musicSource = 'menu';
-            this.playTrack('menu.mp4', 0.25);
-        }.bind(this);
-        
-        // Game music (Solaris) — low volume background ambience
-        this.startGameMusic = function() {
-            console.log('🎵 startGameMusic called, musicSource:', this.musicSource, 'musicPlaying:', this.musicPlaying);
-            if (this.musicSource === 'game' && this.musicPlaying) {
-                console.log('🎵 startGameMusic: already playing game music, skip');
-                return;
-            }
-            this.musicSource = 'game';
-            this.playTrack('ambient.mp4', 0.12);
-        }.bind(this);
-        
-        this.stopMusic = function() {
-            if (this.backgroundMusic) {
-                this.backgroundMusic.pause();
-                this.backgroundMusic = null;
-            }
-            this.musicPlaying = false;
-            this.musicSource = 'none';
         }.bind(this);
         
         // Ensure AudioContext is ready for playback (called during user gestures)
@@ -389,8 +325,6 @@ class ChessGame {
         this._winProbBusy = false;
         this._analysisEngineInit = null;
         this._lastMateIn = null;
-        this._playTrackToken = 0;
-
         // Council Mode (Grandmaster Council)
         this.councilMode = false;
         this._councilResults = null;
@@ -1391,46 +1325,36 @@ class ChessGame {
         }
     }
 
-    async _initEngineAsync() {
-        // Initialize Stockfish 18 (native) via WebSocket bridge — strongest engine available
+    _initEngineAsync() {
+        // Single-flight: concurrent callers share one init; a failed init may retry.
+        if (this._engineInitPromise) return this._engineInitPromise;
+        this._engineInitPromise = this._doInitEngines().finally(() => {
+            if (!this.stockfish) this._engineInitPromise = null;
+        });
+        return this._engineInitPromise;
+    }
+
+    async _doInitEngines() {
+        // Stockfish first — the bot cannot move without it. The ws:// bridges only
+        // exist when start-engines.sh is running locally; in the browser they
+        // refuse immediately.
         try {
             const reckless = new RecklessClient();
             await reckless.connect('ws://localhost:9001');
             reckless.postMessage('uci');
             await this._waitForUciMessage(reckless, msg => msg === 'uciok', 8000);
-            // Native Stockfish: Threads=all cores, Hash=4GB, Overhead=10ms
-            // (bridge.js also sends these at startup, but sending again here is harmless)
             const numThreads = Math.max(2, navigator.hardwareConcurrency || 4);
             reckless.postMessage(`setoption name Threads value ${numThreads}`);
             reckless.postMessage('setoption name Hash value 4096');
             reckless.postMessage('setoption name Move Overhead value 10');
             reckless.postMessage('isready');
             await this._waitForUciMessage(reckless, msg => msg === 'readyok', 8000);
-            console.log(`✅ Server Stockfish 18 initialized (native, Threads=${numThreads}, Hash=4096MB)`);
             this.recklessEngine = reckless;
+            console.log(`✅ Server Stockfish 18 initialized (native, Threads=${numThreads}, Hash=4096MB)`);
         } catch (e) {
-            console.warn('⚠️ Server Stockfish bridge not available:', e.message);
             this.recklessEngine = null;
         }
-        
-        // Initialize LCZero via WebSocket bridge (native, ~10x faster than WASM)
-        let lc0Bridge = null;
-        try {
-            const lc0 = new RecklessClient();
-            await lc0.connect('ws://localhost:9003');
-            lc0.postMessage('uci');
-            await this._waitForUciMessage(lc0, msg => msg === 'uciok', 10000);
-            lc0.postMessage('isready');
-            await this._waitForUciMessage(lc0, msg => msg === 'readyok', 15000);
-            console.log('✅ Server-side LCZero initialized (native, BLAS backend)');
-            lc0Bridge = lc0;
-        } catch (e) {
-            console.warn('⚠️ LCZero bridge (port 9003) not available, falling back to WASM:', e.message);
-        }
-        this.lczero = lc0Bridge || await this.initLCZero();
-        this.lczeroReady = !!this.lczero;
 
-        // Initialize Reckless v0.9.0 (~3767 ELO) via WebSocket bridge — stronger than WASM Stockfish
         let recklessBridge = null;
         try {
             const recklessClient = new RecklessClient();
@@ -1443,18 +1367,47 @@ class ChessGame {
             recklessClient.postMessage('setoption name MoveOverhead value 10');
             recklessClient.postMessage('isready');
             await this._waitForUciMessage(recklessClient, msg => msg === 'readyok', 8000);
-            console.log(`✅ Reckless v0.9.0 initialized (native, Threads=${numThreads}, Hash=4096MB)`);
             recklessBridge = recklessClient;
+            console.log('✅ Reckless v0.9.0 initialized (native bridge)');
         } catch (e) {
-            console.warn('⚠️ Reckless bridge (port 9002) not available:', e.message);
+            recklessBridge = null;
         }
-        // Prefer Reckless bridge over WASM Stockfish, fall back to WASM
+
         this.stockfish = recklessBridge || await this.initStockfish();
         this.stockfishReady = !!this.stockfish;
-        
-        if (!this.stockfish && !this.recklessEngine) {
-            console.error('❌ All engines failed to initialize!');
+        if (!this.stockfish) {
+            console.error('❌ All Stockfish variants failed to initialize');
         }
+
+        // LCZero (neural, Council/analysis) loads in the background so its slow
+        // weight load can never delay the bot's first move.
+        this._initLc0Async();
+    }
+
+    _initLc0Async() {
+        if (this._lc0InitPromise) return this._lc0InitPromise;
+        this._lc0InitPromise = (async () => {
+            try {
+                const lc0 = new RecklessClient();
+                await lc0.connect('ws://localhost:9003');
+                lc0.postMessage('uci');
+                await this._waitForUciMessage(lc0, msg => msg === 'uciok', 10000);
+                lc0.postMessage('isready');
+                await this._waitForUciMessage(lc0, msg => msg === 'readyok', 15000);
+                this.lczero = lc0;
+                this.lczeroReady = true;
+                console.log('✅ Server-side LCZero initialized (native)');
+            } catch (e) {
+                const wasm = await this.initLCZero();
+                this.lczero = wasm;
+                this.lczeroReady = !!wasm;
+            }
+        })().catch(e => {
+            console.warn('⚠️ LCZero unavailable:', e.message);
+            this.lczero = null;
+            this.lczeroReady = false;
+        });
+        return this._lc0InitPromise;
     }
 
     /** Apply Contempt value to all engines that support it (NNUE Stockfish + bridge engine) */
@@ -1699,7 +1652,7 @@ class ChessGame {
         const board = new Chess(fen);
         const moves = board.moves();
         const moveCount = moves.length;
-        const inCheck = board.isCheck();
+        const inCheck = board.in_check();
         const captures = moves.filter(m => m.includes('x')).length;
         const checks = moves.filter(m => m.includes('+')).length;
         const pieceCount = (fen.split(' ')[0].match(/[pnbrqk]/gi) || []).length;
@@ -1928,16 +1881,29 @@ class ChessGame {
         console.log('🏛️ ════════════════════════════════════════');
         console.log(`📌 Position: ${fen}`);
 
+        // Weights follow measured strength on this machine: Stockfish 18 and Reckless
+        // both search 700k-900k nodes/s, LCZero runs the 320b net on CPU at ~13 nodes/s.
+        // LCZero must never be able to decide a split between the two alpha-beta engines.
         const engines = [
-            { engine: this.recklessEngine,  name: 'Server Stockfish 18', weight: 2, icon: '🖥️', searchMs: 0 },
-            { engine: this.stockfish,       name: 'Reckless v0.9.0',    weight: 2, icon: '⚡',  searchMs: 0 },
-            { engine: this.lczero,          name: 'LCZero',             weight: 2, icon: '🌐',  searchMs: 0 }
+            { engine: this.recklessEngine,  name: 'Server Stockfish 18', weight: 3, icon: '🖥️', searchMs: 0, family: 'alpha-beta', senior: true },
+            { engine: this.stockfish,       name: 'Reckless v0.9.0',     weight: 3, icon: '⚡',  searchMs: 0, family: 'alpha-beta' },
+            { engine: this.lczero,          name: 'LCZero',              weight: 1, icon: '🌐',  searchMs: 0, family: 'neural' }
         ];
+        // An engine that searched fewer than this many nodes abstains instead of voting.
+        const MIN_VOTE_NODES = 200;
 
         // Adaptive time: assess complexity and scale search time accordingly
         const posInfo = this._assessComplexity(fen);
         const baseMs = posInfo.baseMs;
-        for (const e of engines) e.searchMs = baseMs;
+        // LCZero's BLAS backend saturates every core while returning ~13 nodes/s, so a
+        // full budget both adds noise and starves the two engines that can calculate.
+        // Give it a short look — long enough to produce a move for the panel — and let
+        // the alpha-beta pair keep the machine for the rest of the window.
+        for (const e of engines) {
+            e.searchMs = e.family === 'neural'
+                ? Math.min(2500, Math.max(1500, Math.round(baseMs * 0.25)))
+                : baseMs;
+        }
         console.log(`⏱️  Adaptive time: ${baseMs}ms/move (complexity=${posInfo.complexity}, pieces=${posInfo.pieceCount}, inCheck=${posInfo.inCheck})`);
 
         // Filter out unavailable engines
@@ -1964,44 +1930,30 @@ class ChessGame {
             return;
         }
 
-        // Send FEN to all engines in parallel with early consensus detection.
-        // If two engines agree (4 of 6 total votes), cancel remaining search.
-        const totalWeight = available.reduce((s, e) => s + e.weight, 0);
-        const partialVotes = {};
-        let consensusReached = false;
-
-        const results = await Promise.all(available.map((e) => {
-            return this._queryEngine(e.engine, fen, e.name, e.searchMs).then(result => {
-                if (!consensusReached && result.move) {
-                    partialVotes[result.move] = (partialVotes[result.move] || 0) + e.weight;
-                    // Consensus: any move with > half total weight is mathematically unbeatable
-                    if (partialVotes[result.move] > totalWeight / 2) {
-                        consensusReached = true;
-                        console.log(`🏛️  Early consensus! ${result.move} has ${partialVotes[result.move]}/${totalWeight} votes`);
-                        // Stop remaining engines — their vote can't change the winner
-                        available.forEach(other => {
-                            if (other.engine !== e.engine) {
-                                try {
-                                    other.engine.postMessage('stop');
-                                    console.log(`⏹️  Stopped ${other.name} (consensus reached)`);
-                                } catch (_) {}
-                            }
-                        });
-                    }
-                }
-                return result;
-            });
-        }));
+        // Send FEN to all engines in parallel for the same adaptive budget.
+        // No early-stop: with three unequal engines, "consensus" lets the weakest
+        // member stop the strongest one mid-search.
+        const results = await Promise.all(available.map(e =>
+            this._queryEngine(e.engine, fen, e.name, e.searchMs)
+        ));
 
         // Build council results
-        this._councilResults = available.map((e, i) => ({
-            name: e.name,
-            icon: e.icon,
-            move: results[i].move,
-            score: results[i].score,
-            scoreDisplay: results[i].scoreDisplay,
-            weight: e.weight
-        }));
+        this._councilFen = fen;
+        this._councilResults = available.map((e, i) => {
+            const r = results[i] || {};
+            return {
+                name: e.name,
+                icon: e.icon,
+                move: r.move || null,
+                score: r.score || 0,
+                scoreDisplay: r.scoreDisplay || '—',
+                nodes: r.nodes || 0,
+                weight: e.weight,
+                family: e.family,
+                senior: !!e.senior,
+                abstained: !r.move || (r.nodes || 0) < MIN_VOTE_NODES
+            };
+        });
 
         // Log all votes before tallying with engine thoughts
         console.log(`🏛️ ──────── Council Votes ────────`);
@@ -2011,83 +1963,49 @@ class ChessGame {
             console.log(`${r.icon} ${r.name}: ${voteStr} ${thought}`);
         }
 
-        // 🎨 Weighted vote with creativity bonuses — not just raw consensus.
-        // Tiebreaker: when votes are close, prefer LCZero's pick (creative diversity).
+        // The two alpha-beta engines are the real council. When they agree, that is the
+        // answer. When they disagree, the neural engine's vote must not break the tie:
+        // a CPU LCZero runs at ~13 nodes/s, so its opinion on that split is noise.
+        const abResults = this._councilResults.filter(r => r.family === 'alpha-beta' && !r.abstained);
+        const abSplit = new Set(abResults.map(r => r.move)).size > 1;
+
+        // Weighted vote. Abstaining engines (too few nodes) do not count.
         const voteTally = {};
         for (const r of this._councilResults) {
-            if (!r.move) continue;
+            if (!r.move || r.abstained) continue;
+            if (abSplit && r.family !== 'alpha-beta') continue;
             voteTally[r.move] = (voteTally[r.move] || 0) + r.weight;
         }
 
-        // 🎨 Creativity bonus: LCZero's unique finds get +1 extra consideration.
-        // This ensures the MCTS engine's different perspective is actually heard,
-        // not drowned out by two alpha-beta engines agreeing.
-        const lc0Result = this._councilResults.find(r => r.name === 'LCZero');
-        if (lc0Result && lc0Result.move && Object.keys(voteTally).length > 1) {
-            const onlyLCZero = !this._councilResults.some(
-                r => r.name !== 'LCZero' && r.move === lc0Result.move
-            );
-            if (onlyLCZero) {
-                voteTally[lc0Result.move] = (voteTally[lc0Result.move] || 0) + 1;
-                console.log(`🎨 Creativity bonus! LCZero's ${lc0Result.move} is unique (+1)`);
-            }
-        }
+        // Winner: highest weight. A tie means the alpha-beta engines disagree, so the
+        // tie is settled by re-evaluating both moves with the strongest engine — never
+        // by comparing raw scores from different engines, whose scales are not the same.
+        const ranked = Object.entries(voteTally).sort((a, b) => b[1] - a[1]);
+        let topMove = null, topWeight = 0;
 
-        // Winner selection: primary by weight, tiebreak by creativity preference
-        let topMove = null, topWeight = 0, topScore = -Infinity;
-        for (const [move, weight] of Object.entries(voteTally)) {
-            const moveResults = this._councilResults.filter(r => r.move === move);
-            const avgScore = moveResults.reduce((s, r) => s + r.score, 0) / moveResults.length;
-
-            // Highest weight wins. When votes are close (within 1), prefer LCZero's pick
-            // to favor creative diversity over stale alpha-beta consensus.
-            const lc0Prefers = lc0Result && lc0Result.move === move;
-            const creativeBreak = lc0Prefers && Math.abs(weight - topWeight) <= 1 && topMove !== null;
-
-            if (weight > topWeight || (weight === topWeight && avgScore > topScore) || creativeBreak) {
-                topWeight = weight;
-                topScore = avgScore;
-                topMove = move;
-            }
+        if (ranked.length === 0) {
+            const senior = this._councilResults.find(r => r.senior && r.move);
+            topMove = senior ? senior.move : ((this._councilResults.find(r => r.move) || {}).move || null);
+            console.warn(`🏛️  No valid votes — falling back to ${topMove}`);
+        } else if (ranked.length > 1 && ranked[0][1] === ranked[1][1]) {
+            const candidates = ranked.filter(([, w]) => w === ranked[0][1]).map(([m]) => m);
+            console.log(`🏛️  Split vote (${candidates.join(' / ')}) — Stockfish 18 arbitrates`);
+            topMove = await this._arbitrateMoves(fen, candidates, posInfo.baseMs);
+            topWeight = ranked[0][1];
+            if (!topMove) topMove = ranked[0][0];
+        } else {
+            topMove = ranked[0][0];
+            topWeight = ranked[0][1];
         }
 
         console.log(`🏛️ ──────── Vote Tally ────────`);
-        for (const [move, weight] of Object.entries(voteTally)) {
-            const creativeMark = lc0Result && lc0Result.move === move ? ' 🎨' : '';
-            const marker = (move === topMove) ? ` ← SELECTED${creativeMark}` : '';
-            console.log(`   ${move}: ${weight} votes${marker}`);
+        for (const r of this._councilResults) {
+            const note = r.abstained ? ` abstained (${r.nodes} nodes)` : ` vote ${r.move} x${r.weight}`;
+            console.log(`   ${r.name}:${note}`);
         }
-
-        // 🧊 Anti-Stockfish override: closed positions (pawn walls, blockades, fortresses)
-        // are where alpha-beta + NNUE misevaluates long-term plans — Stockfish's eval says
-        // +1.5 in positions that are actually dead draws, and vice versa. LCZero's MCTS
-        // sees through pawn chains. When the alpha-beta engines confidently agree on a
-        // DIFFERENT move in a closed position, trust the MCTS perspective.
-        const antiSFResult = this._councilResults.find(r => r.name === 'LCZero' && r.move);
-        if (antiSFResult && topMove !== antiSFResult.move) {
-            const abEngines = this._councilResults.filter(r => r.name !== 'LCZero' && r.move);
-            const abAllSame = abEngines.length > 0 && abEngines.every(r => r.move === abEngines[0].move);
-            const abAllDifferent = abEngines.length > 0 && abEngines.every(r => r.move !== antiSFResult.move);
-            const notLosing = antiSFResult.score > -150; // LCZero doesn't think position is lost
-
-            if (abAllSame && abAllDifferent && notLosing && this._isClosedPosition(fen)) {
-                // Alpha-beta engines confidently agree on a different move in a closed position
-                // → NNUE overconfidence. LCZero's long-term evaluation wins.
-                console.log(`🧊 ════════════════════════════════════════════`);
-                console.log(`🧊  ANTI-STOCKFISH OVERRIDE — closed position detected!`);
-                console.log(`🧊  Alpha-beta engines agree on ${abEngines[0].move} (${abEngines[0].scoreDisplay})`);
-                console.log(`🧊  LCZero's MCTS sees ${antiSFResult.move} (${antiSFResult.scoreDisplay}) — long-term plan`);
-                console.log(`🧊  Overriding to MCTS perspective (NNUE is overconfident in blockades)`);
-                console.log(`🧊 ════════════════════════════════════════════`);
-                topMove = antiSFResult.move;
-                topWeight = (voteTally[antiSFResult.move] || 0) + 2; // override boost for display
-            } else if (abAllDifferent && notLosing && this._isClosedPosition(fen)) {
-                // Softer version: alpha-beta engines disagree with each other in a closed
-                // position — LCZero's MCTS breaks the tie with its long-term plan.
-                console.log(`🧊 Closed position tie-break: alpha-beta engines split, trusting LCZero (${antiSFResult.move})`);
-                topMove = antiSFResult.move;
-                topWeight = (voteTally[antiSFResult.move] || 0) + 1;
-            }
+        for (const [move, weight] of ranked) {
+            const marker = (move === topMove) ? ' ← SELECTED' : '';
+            console.log(`   ${move}: ${weight} points${marker}`);
         }
 
         // Verify the winning move isn't a blunder using tactical alarm
@@ -2145,15 +2063,21 @@ class ChessGame {
         if (movetime === undefined) movetime = 5000;
         console.log(`🔍 ${label} thinking... (movetime=${movetime}ms)`);
         return new Promise((resolve) => {
-            let bestScore = 0, bestMove = null, scoreDisplay = '0.0';
+            let bestScore = 0, bestMove = null, scoreDisplay = '0.0', nodes = 0;
             const timeout = setTimeout(() => {
                 engine.removeEventListener('message', listener);
-                console.warn(`⏰ ${label} timed out (${movetime + 1000}ms)`);
-                resolve({ move: bestMove, score: bestScore, scoreDisplay });
+                // Free the engine: an escaped search would eat the next move's time
+                try { engine.postMessage('stop'); } catch (e) {}
+                console.warn(`⏰ ${label}: no response within ${movetime + 1000}ms (last: ${bestMove || 'none'}, ${nodes} nodes) — abstaining`);
+                resolve({ move: bestMove, score: bestScore, scoreDisplay, nodes });
             }, movetime + 1000);
 
             const listener = (event) => {
                 const msg = event.data;
+                // Node count tells us how much search actually happened — an engine
+                // that returns a move after 50 nodes is guessing, not analysing.
+                const nodesMatch = msg.match(/\bnodes (\d+)/);
+                if (nodesMatch) nodes = parseInt(nodesMatch[1]);
                 const cpMatch = msg.match(/score cp (-?\d+)/);
                 const mateMatch = msg.match(/score mate (-?\d+)/);
                 if (cpMatch) {
@@ -2177,16 +2101,37 @@ class ChessGame {
                     } catch (e) {
                         console.warn('⚠️ Engine thought description failed:', e);
                     }
-                    console.log(`✅ ${label} → ${bestMove} (${scoreDisplay}) ${thought}`);
-                    resolve({ move: bestMove, score: bestScore, scoreDisplay });
+                    console.log(`✅ ${label} → ${bestMove} (${scoreDisplay}) [${nodes} nodes] ${thought}`);
+                    resolve({ move: bestMove, score: bestScore, scoreDisplay, nodes });
                 }
             };
             engine.addEventListener('message', listener);
-            // ucinewgame clears stale hash state between positions (avoids search pollution)
-            engine.postMessage('ucinewgame');
+            // No ucinewgame here: the transposition table is keyed by position, so keeping
+            // it warm across moves only helps, and clearing a 4GB table costs real search time.
             engine.postMessage(`position fen ${fen}`);
             engine.postMessage(`go movetime ${movetime}`);
         });
+    }
+
+    /** Settle a split vote. The two alpha-beta engines disagree, so give the strongest
+     *  one a fresh, longer search on the disputed position. Its transposition table is
+     *  still warm from the first pass, so this searches deeper than a cold repeat would,
+     *  and it can even surface a third move both engines overlooked. Never compare raw
+     *  scores across different engines — their scales are not the same. */
+    async _arbitrateMoves(fen, candidates, ms) {
+        const judge = this.recklessEngine || this.stockfish;   // recklessEngine = Stockfish 18
+        if (!judge) return candidates[0];
+        if (!candidates || candidates.length < 2) return candidates ? candidates[0] : null;
+
+        const budget = Math.max(2500, Math.round(ms || 3000));
+        const res = await this._queryEngine(judge, fen, 'Arbiter', budget);
+        if (!res.move) {
+            console.warn('🏛️  Arbiter returned no move — keeping the senior vote');
+            return candidates[0];
+        }
+        const why = candidates.includes(res.move) ? 'backs one of the split moves' : 'found a third move';
+        console.log(`🏛️  Arbiter ${why}: ${res.move} (${res.scoreDisplay}, depth-first re-search)`);
+        return res.move;
     }
 
     /** Query engine with PV extraction — returns best move, score, AND full principal variation line.
@@ -2198,7 +2143,8 @@ class ChessGame {
             let bestScore = 0, bestMove = null, scoreDisplay = '0.0', pv = '';
             const timeout = setTimeout(() => {
                 engine.removeEventListener('message', listener);
-                resolve({ move: bestMove, score: bestScore, scoreDisplay, pv });
+                // Keep the return shape identical to the success path: callers expect an array
+                resolve({ move: bestMove, score: bestScore, scoreDisplay, pv: pv.split(/\s+/).filter(s => s.length >= 4) });
             }, movetime + 1000);
 
             const listener = (event) => {
@@ -2680,7 +2626,6 @@ class ChessGame {
         }
 
         this.stopTimer();
-        this.stopMusic();
         this.showGameOverModal();
         // Only celebrate when the local player actually won
         const localWon = (result.winner === 'white' && this.playerColor === 'w') ||
@@ -2782,10 +2727,6 @@ class ChessGame {
         this.setupEventListeners();
         this.updateStatus();
         
-        // Start menu background music (browser blocks on first attempt,
-        // but the retry mechanism in playTrack will keep trying until allowed)
-        this.startMenuMusic();
-        
         // Add event delegation for move list clicks (navigate + annotations)
         if (this.movesList) {
             this.movesList.addEventListener('click', (e) => {
@@ -2858,7 +2799,6 @@ class ChessGame {
                 
                 // Update start button
                 window.chessGame.checkAllSelected();
-                window.chessGame.startMenuMusic();
                 
             });
         });
@@ -3135,8 +3075,20 @@ class ChessGame {
         return div.innerHTML;
     }
 
+    /** Hide the bot-selection drawer without touching game state. */
+    hidePlayDrawer() {
+        const drawer = document.getElementById('chessSidebar');
+        if (!drawer) return;
+        drawer.classList.remove('sidebar-visible');
+        const backdrop = document.getElementById('chessSidebarBackdrop');
+        if (backdrop) backdrop.classList.remove('active');
+        setTimeout(() => {
+            if (!drawer.classList.contains('sidebar-visible')) drawer.style.display = 'none';
+        }, 350);
+    }
+
     startGame() {
-        console.log('🎵 startGame called, timerMode =', this.timerMode, 'musicPlaying =', this.musicPlaying, 'audioContext =', !!this.audioContext);
+        console.log('StartGame: timerMode =', this.timerMode, 'audioContext =', !!this.audioContext);
         
         // Show chess.com-style VS screen overlay
         this.showVsScreen();
@@ -3172,7 +3124,7 @@ class ChessGame {
         // Hide sidebar backdrop so board is fully visible and clickable
         const backdrop = document.getElementById('chessSidebarBackdrop');
         if (backdrop) backdrop.classList.remove('active');
-        this.startGameMusic();
+        this.hidePlayDrawer();
         
         // Initialize timers based on selected mode
         if (this.timerMode === 'infinite' || !['bullet', 'blitz', 'rapid', 'classical'].includes(this.timerMode)) {
@@ -3411,9 +3363,6 @@ class ChessGame {
         this.gameOver = true;
         this.updateTurnIndicator();
         
-        // Stop background music
-        this.stopMusic();
-        
         if (this.isOnlineGame) {
             this.statusDisplay.textContent = 'You ran out of time! Opponent wins!';
             if (this.onlineGameRef) {
@@ -3460,9 +3409,6 @@ class ChessGame {
         this.stopTimer();
         this.gameOver = true;
         this.updateTurnIndicator();
-        
-        // Stop background music
-        this.stopMusic();
         
         if (this.isOnlineGame) {
             this.statusDisplay.textContent = 'Opponent ran out of time! You win!';
@@ -4137,7 +4083,6 @@ class ChessGame {
         if (!this.gameStarted || this.gameOver) return;
         
         this.stopTimer();
-        this.stopMusic();
         this.gameOver = true;
         
         const botDisplayName = this.getBotDisplayName();
@@ -4841,11 +4786,11 @@ class ChessGame {
             </div>
             <div class="council-engines">
                 ${this._councilResults.map(r => `
-                    <div class="council-engine${r.chosen ? ' chosen' : ''}">
+                    <div class="council-engine${r.chosen ? ' chosen' : ''}${r.abstained ? ' abstained' : ''}">
                         <span class="council-engine-icon">${r.icon}</span>
                         <span class="council-engine-name">${r.name}</span>
-                        <span class="council-engine-move">${this._uciToSan(r.move)}</span>
-                        <span class="council-engine-score">${r.scoreDisplay}</span>
+                        <span class="council-engine-move">${r.abstained ? 'abstains' : this._uciToSan(r.move, this._councilFen)}</span>
+                        <span class="council-engine-score">${r.abstained ? `${r.nodes} nodes` : r.scoreDisplay}</span>
                         ${r.chosen ? '<span class="council-chosen-badge">✓ Chosen</span>' : ''}
                     </div>
                 `).join('')}
@@ -4854,11 +4799,11 @@ class ChessGame {
         panel.style.display = 'block';
     }
 
-    /** Convert UCI move to algebraic notation for display */
-    _uciToSan(uci) {
+    /** Convert UCI move to algebraic notation for display (from the position it was played in) */
+    _uciToSan(uci, fen) {
         if (!uci || uci.length < 4) return uci;
         try {
-            const tempChess = new Chess(this.chess.fen());
+            const tempChess = new Chess(fen || this.chess.fen());
             const m = tempChess.move({ from: uci.substring(0, 2), to: uci.substring(2, 4), promotion: uci.length > 4 ? uci[4] : undefined });
             return m ? m.san : uci.substring(2, 4);
         } catch (e) {
@@ -4884,7 +4829,19 @@ class ChessGame {
         if (this.selectedBot !== 'tester' || !this.ratingData.pendingMoves || this.ratingData.pendingMoves.length === 0) {
             return;
         }
+        // The rating curve was fitted with this exact engine at a fixed depth. Falling
+        // back to the in-browser build would produce numbers on a different scale, so
+        // say so instead of reporting a rating that means nothing.
+        if (!this.recklessEngine) {
+            console.error('❌ Tester needs the analysis bridge on ws://localhost:9001 — run start-engines.sh');
+            this.ratingData.analysisFailed = 'bridge';
+            return;
+        }
         const moveCount = this.ratingData.pendingMoves.length;
+
+        // The bot's last move may still be searching. UCI runs one search at a time, so
+        // flush it before queueing analysis evaluations.
+        await this._waitForEngineIdle();
         
         // Determine result
         const playerLost = this.chess.in_checkmate() && this.chess.turn() === this.playerColor;
@@ -4894,6 +4851,7 @@ class ChessGame {
         // Initialize metrics
         let totalCentipawnLoss = 0;
         let totalPointLoss = 0;
+        let analysedMoves = 0;
         let blunders = 0;
         let mistakes = 0;
         let inaccuracies = 0;
@@ -4907,55 +4865,63 @@ class ChessGame {
             const moveData = this.ratingData.pendingMoves[i];
             
             try {
+                // Opening moves are theory, not skill. The curve was fitted with these
+                // excluded, so they must be excluded here too or the average drifts low.
+                const fenParts = moveData.fen.split(' ');
+                const ply = 2 * (parseInt(fenParts[5], 10) - 1) + (fenParts[1] === 'b' ? 1 : 0);
+                if (ply < TESTER_OPENING_PLIES) {
+                    continue;
+                }
+
                 // Check if this is a forced move (should not be rated)
-                const isForced = await this.isForcedMove(moveData.fen, moveData.san);
+                const isForced = await this.isForcedMove(moveData.fen);
                 
                 if (isForced) {
                     forcedMoves++;
                     continue; // Skip this move from analysis
                 }
-                                // Get position evaluation before the move (from White's perspective)
-                const evalBefore = await this.getPositionEvaluation(moveData.fen);
-                
-                // Determine whose turn it is
-                const isWhiteTurn = moveData.fen.split(' ')[1] === 'w';
-                
-                // Get the position after the player's move
+                // Fixed-depth evaluation, same depth for every position in every game —
+                // the rating curve was fitted at this depth, so the numbers are comparable.
+                const depth = TESTER_DEPTH;
+                const moveColor = moveData.fen.split(' ')[1];
+                const isWhiteTurn = moveColor === 'w';
+
+                const nodeBefore = await this._evalNode(moveData.fen, depth);
+                if (!nodeBefore) throw new Error('analysis engine unavailable');
+
                 const tempChess = new Chess(moveData.fen);
-                tempChess.move(moveData.san);
+                const playedMove = tempChess.move(moveData.san);
+                const playedUci = playedMove.from + playedMove.to + (playedMove.promotion || '');
                 const fenAfter = tempChess.fen();
-                const evalAfter = await this.getPositionEvaluation(fenAfter);
-                
-                // Calculate centipawn loss correctly
-                // Stockfish eval is always from White's perspective
-                // If it's White's turn and eval decreases (e.g., +100 → -50), that's a loss of 150
-                // If it's Black's turn and eval increases (e.g., -100 → +50), that's a loss of 150
-                
-                let centipawnLoss = 0;
-                
-                if (isWhiteTurn) {
-                    // White moved: positive eval is good for White
-                    // If evalBefore > evalAfter, White made the position worse
-                    centipawnLoss = Math.max(0, evalBefore - evalAfter);
-                } else {
-                    // Black moved: negative eval is good for Black
-                    // If evalBefore < evalAfter, Black made the position worse (eval became more positive)
-                    centipawnLoss = Math.max(0, evalAfter - evalBefore);
+
+                const nodePlayed = await this._evalNode(fenAfter, depth);
+                if (!nodePlayed) throw new Error('analysis engine unavailable');
+                // Score the move against what the engine would have played instead.
+                // Comparing two children of the same position cancels the engine's own
+                // eval drift, and unlike a raw before/after delta it still measures a
+                // mistake in a position that is already lost.
+                let nodeBest = nodePlayed;
+                if (nodeBefore.move && nodeBefore.move !== playedUci) {
+                    const bestBoard = new Chess(moveData.fen);
+                    const bm = nodeBefore.move;
+                    const ok = bestBoard.move({
+                        from: bm.slice(0, 2), to: bm.slice(2, 4),
+                        promotion: bm.length > 4 ? bm[4] : undefined
+                    });
+                    if (ok) {
+                        const nodeAlt = await this._evalNode(bestBoard.fen(), depth);
+                        if (nodeAlt) nodeBest = nodeAlt;
+                    }
                 }
-                
-                
+
+                const centipawnLoss = Math.max(0, Math.abs(nodeBest.score - nodePlayed.score));
                 totalCentipawnLoss += centipawnLoss;
-                // === Expected-points loss classification (centipawn-based, chess.com style) ===
-                // Normalize raw Stockfish scores to White's perspective for ChessAnalyzer
-                const moveColor = isWhiteTurn ? 'w' : 'b';
-                const evalBeforeWhite = isWhiteTurn ? evalBefore : -evalBefore;
-                const evalAfterWhite = isWhiteTurn ? -evalAfter : evalAfter;
-                
-                // Convert to ChessAnalyzer format for point-loss computation
-                const evalObjBefore = { type: 'cp', value: evalBeforeWhite };
-                const evalObjAfter = { type: 'cp', value: evalAfterWhite };
-                const pointLoss = ChessAnalyzer.getExpectedPointsLoss(evalObjBefore, evalObjAfter, moveColor);
+
+                const pointLoss = Math.max(0,
+                    this._winPct(nodeBest.score, isWhiteTurn) -
+                    this._winPct(nodePlayed.score, isWhiteTurn));
                 totalPointLoss += pointLoss;
+                analysedMoves++;
                 
                 // Check for brilliant move BEFORE regular classification
                 // Brilliant = sound material sacrifice using piece-safety analysis:
@@ -4995,6 +4961,7 @@ class ChessGame {
                 totalCentipawnLoss += 200;
                 totalPointLoss += 0.15; // ~0.15 point loss = Mistake severity
                 mistakes++;
+                analysedMoves++;
             }
         }
         
@@ -5010,111 +4977,158 @@ class ChessGame {
         this.ratingData.result = playerLost ? 'loss' : (playerWon ? 'win' : 'draw');
         
         // Compute accuracy using centipawn-loss formula (chess.com style)
-        const avgPointLoss = totalPointLoss / Math.max(1, moveCount);
+        const avgPointLoss = totalPointLoss / Math.max(1, analysedMoves);
         this.ratingData.accuracy = Math.round(ChessAnalyzer.getMoveAccuracy(avgPointLoss) * 10) / 10;
+        this.ratingData.analysedMoves = analysedMoves;
         
         
-        // Calculate ELO based on comprehensive metrics
-        // Range: 200-3000
-        
-        // Start with base of 1500 (average player)
-        let estimatedELO = 1500;
-        
-        // Factor 1: Game result (strong impact)
-        if (playerLost) {
-            estimatedELO -= 300; // Lost game
-        } else if (playerWon) {
-            estimatedELO += 400; // Won game
-        } else if (isDraw) {
-            estimatedELO += 100; // Drew
+        // Rating estimate from move quality, if a calibrated curve is loaded.
+        // Without one, no number is reported at all — a placeholder would be worse
+        // than saying nothing, because it looks just as authoritative as a real one.
+        const calibrated = this._calibratedRating(avgPointLoss, analysedMoves);
+        if (calibrated.unavailable) {
+            this.ratingData.ratingUnavailable = true;
+            this.ratingData.estimatedELO = null;
+            return;
         }
-        
-        // Factor 2: Move quality (average point loss)
-        // Point-loss is context-aware: same centipawn loss = bigger penalty in close games
-                // Uses centipawn-based thresholds (chess.com style)
-        
-        // Scale ELO based on average point loss
-        // < 0.01 avgPL = Best moves only → GM precision
-        // < 0.045 avgPL = Excellent → strong player
-        // < 0.08 avgPL = Okay → intermediate
-        // < 0.12 avgPL = Inaccuracy → weak
-        // < 0.22 avgPL = Mistake → poor
-        // >= 0.22 avgPL = Blunder → very poor
-        
-        if (avgPointLoss < 0.01) {
-            estimatedELO = Math.min(estimatedELO + 800, 3000);
-        } else if (avgPointLoss < 0.045) {
-            estimatedELO = Math.min(estimatedELO + 500, 2700);
-        } else if (avgPointLoss < 0.08) {
-            estimatedELO = Math.min(estimatedELO + 200, 2200);
-        } else if (avgPointLoss < 0.12) {
-            estimatedELO = Math.max(estimatedELO - 100, 800);
-        } else if (avgPointLoss < 0.22) {
-            estimatedELO = Math.max(estimatedELO - 400, 400);
-        } else {
-            estimatedELO = Math.max(estimatedELO - 700, 200);
-        }
-        
-        // Factor 3: Blunder rate
-        const blunderRate = blunders / moveCount;
-        
-        if (blunderRate > 0.4) {
-            estimatedELO -= 500; // Very high blunder rate
-        } else if (blunderRate > 0.3) {
-            estimatedELO -= 400; // High blunder rate
-        } else if (blunderRate > 0.2) {
-            estimatedELO -= 250; // Moderate blunder rate
-        } else if (blunderRate > 0.1) {
-            estimatedELO -= 100; // Low blunder rate
-        }
-        
-        // Factor 4: Best move rate
-        const bestMoveRate = bestMoves / moveCount;
-        
-        if (bestMoveRate > 0.7) {
-            estimatedELO += 400; // Exceptional accuracy
-        } else if (bestMoveRate > 0.5) {
-            estimatedELO += 250; // Very good accuracy
-        } else if (bestMoveRate > 0.3) {
-            estimatedELO += 100; // Good accuracy
-        } else if (bestMoveRate > 0.15) {
-            estimatedELO += 30; // Decent accuracy
-        }
-        
-        // Factor 5: Brilliant moves bonus
-        // Brilliant moves are extremely rare — each one shows deep tactical vision
-        if (brilliantMoves === 1) {
-            estimatedELO += 60; // Found a hidden tactical gem
-        } else if (brilliantMoves === 2) {
-            estimatedELO += 120; // Two brilliants = exceptional tactical skill
-        } else if (brilliantMoves >= 3) {
-            estimatedELO += 200; // Multiple brilliants = extraordinary
-        }
-        
-        // Factor 6: Game length consideration
-        if (moveCount < 3) {
-            // Too few moves, can't estimate accurately
-            estimatedELO = 1200; // Default to beginner-intermediate
-        } else if (moveCount < 8) {
-            // Short game, reduce confidence
-            estimatedELO = Math.round(estimatedELO * 0.85);
-        } else if (moveCount < 15) {
-            // Medium game
-            estimatedELO = Math.round(estimatedELO * 0.95);
-        }
-        
-        // Clamp to valid range: 200-3000
-        estimatedELO = Math.max(200, Math.min(3000, estimatedELO));
-        estimatedELO = Math.round(estimatedELO);
-        
-        this.ratingData.estimatedELO = estimatedELO;
-        
-        
-        // Store the estimate
-        safeStorage.set('testerEstimatedELO', estimatedELO);
-        
+        this.ratingData.ratingUnavailable = false;
+        this.ratingData.estimatedELO = calibrated.rating;
+        this.ratingData.ratingLow = calibrated.low;
+        this.ratingData.ratingHigh = calibrated.high;
+        this.ratingData.ratingGames = calibrated.games;
+        this.ratingData.ratingProvisional = calibrated.provisional;
+
+        safeStorage.set('testerEstimatedELO', calibrated.rating);
+
         // Apply ELO boost
-        this.calculateELOBoost(estimatedELO);
+        this.applyMeasuredRating(calibrated.rating);
+        this.ratingData.pendingMoves = [];
+    }
+
+    /** Expected points (0-1) for the side to move, from a White-relative centipawn score. */
+    _winPct(cp, isWhiteToMove) {
+        const white = 1 / (1 + Math.exp(-0.0035 * cp));
+        return isWhiteToMove ? white : 1 - white;
+    }
+
+    /** Average of the last N games, weighted by move count, so a 60-move game counts
+     *  more than a 20-move one. The rating is read off that average, which is why a
+     *  single bad game cannot swing the estimate. */
+    _calibratedRating(avgPointLoss, moveCount) {
+        // No curve means no evidence for a number, and a made-up one would carry the
+        // same visual authority as a measured one.
+        if (!RATING_CURVE.length || !RATING_CURVE_RESID_SD) {
+            return { unavailable: true };
+        }
+        const history = safeStorage.getJSON('testerRatingHistory', []);
+        const recent = (Array.isArray(history) ? history : [])
+            .filter(h => h && h.pl > 0 && h.moves >= 15)
+            .slice(-RATING_HISTORY_GAMES);
+
+        // Only record this game if it was long enough to mean anything
+        if (moveCount >= 15 && avgPointLoss > 0) {
+            recent.push({ pl: avgPointLoss, moves: moveCount, at: Date.now() });
+            safeStorage.setJSON('testerRatingHistory', recent.slice(-RATING_HISTORY_GAMES));
+        }
+
+        const pool = recent.length ? recent : [{ pl: avgPointLoss || 0.06, moves: 20 }];
+        const weight = pool.reduce((a, h) => a + h.moves, 0);
+        const pl = pool.reduce((a, h) => a + h.pl * h.moves, 0) / Math.max(1, weight);
+
+        const rating = this._ratingFromPointLoss(pl);
+        // Averaging more games only shrinks the *noise* part of the error. The part
+        // that comes from move quality being a coarse proxy for rating never goes
+        // away, so the band narrows toward a floor instead of collapsing.
+        const k = pool.length;
+        const shrink = Math.sqrt(RATING_CURVE_RELIABILITY + (1 - RATING_CURVE_RELIABILITY) / k);
+        const half = Math.max(60, Math.round(RATING_CURVE_RESID_SD * 1.28 * shrink));
+
+        return {
+            rating: Math.round(rating),
+            low: Math.max(200, Math.round(rating - half)),
+            high: Math.min(3000, Math.round(rating + half)),
+            games: pool.length,
+            provisional: pool.length < 3
+        };
+    }
+
+    /** Monotone lookup into the fitted curve, linear between breakpoints. */
+    _ratingFromPointLoss(pl) {
+        const table = RATING_CURVE;
+        if (!table.length) return 1200;
+        if (!(pl > 0)) pl = table[0][0];
+        if (pl <= table[0][0]) return table[0][1];
+        if (pl >= table[table.length - 1][0]) return table[table.length - 1][1];
+        for (let i = 1; i < table.length; i++) {
+            if (pl <= table[i][0]) {
+                const [p0, r0] = table[i - 1];
+                const [p1, r1] = table[i];
+                const t = (pl - p0) / (p1 - p0);
+                return r0 + t * (r1 - r0);
+            }
+        }
+        return table[table.length - 1][1];
+    }
+
+    /** Stop any search in flight and wait until UCI reports the engine idle. */
+    _waitForEngineIdle(timeoutMs = 3000) {
+        const engine = this.recklessEngine;
+        if (!engine) return Promise.resolve();
+        return new Promise((resolve) => {
+            let timer = null;
+            const done = () => {
+                engine.removeEventListener('message', listener);
+                if (timer) clearTimeout(timer);
+                resolve();
+            };
+            const listener = (event) => { if (event.data === 'readyok') done(); };
+            engine.addEventListener('message', listener);
+            engine.postMessage('stop');
+            engine.postMessage('isready');
+            timer = setTimeout(done, timeoutMs);
+        });
+    }
+
+    /** Fixed-depth evaluation over the persistent bridge, returned White-relative.
+     *  Fixed depth rather than movetime so every position in every game is judged by
+     *  the same amount of search.
+     *
+     *  Calls are chained: the bridge is a single engine shared with live play, and UCI
+     *  has no way to tag which `go` a `bestmove` belongs to. Two overlapping searches
+     *  would silently swap scores, so only one may be in flight at a time. */
+    _evalNode(fen, depth) {
+        const engine = this.recklessEngine;
+        if (!engine) return Promise.resolve(null);
+        const run = () => new Promise((resolve) => {
+            let score = null, move = null, settled = false, timer = null;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (timer) clearTimeout(timer);
+                engine.removeEventListener('message', listener);
+                if (score === null) return resolve(null);
+                resolve({ score: fen.split(' ')[1] === 'w' ? score : -score, move });
+            };
+            const listener = (event) => {
+                const msg = event.data;
+                const cp = msg.match(/score cp (-?\d+)/);
+                const mate = msg.match(/score mate (-?\d+)/);
+                if (mate) score = parseInt(mate[1], 10) > 0 ? EVAL_CAP : -EVAL_CAP;
+                else if (cp) score = parseInt(cp[1], 10);
+                const bm = msg.match(/^bestmove\s+(\S+)/);
+                if (bm) {
+                    move = bm[1] === '(none)' ? null : bm[1];
+                    finish();
+                }
+            };
+            engine.addEventListener('message', listener);
+            engine.postMessage(`position fen ${fen}`);
+            engine.postMessage(`go depth ${depth}`);
+            timer = setTimeout(finish, 10000);
+        });
+        const next = this._evalChain ? this._evalChain.then(run, run) : run();
+        this._evalChain = next.catch(() => null);
+        return next;
     }
     
     // Helper function to check if a move is a sacrifice
@@ -5160,92 +5174,15 @@ class ChessGame {
     }
     
 
-    // Check if a move is forced (should not be rated)
-    async isForcedMove(fen, moveSAN) {
+    // Check if a move is forced (should not be rated). Only a single legal move counts —
+    // the same rule the rating curve was fitted with, so the metrics line up.
+    isForcedMove(fen) {
         try {
-            const chess = new Chess(fen);
-            
-            // Get all legal moves
-            const legalMoves = chess.moves({ verbose: true });
-            
-            // If in check, see if there's only one legal move
-            if (chess.in_check()) {
-                // Count legal moves
-                if (legalMoves.length === 1) {
-                    return true;
-                }
-                
-                // If multiple moves, check if only one doesn't lose immediately
-                const playerColor = chess.turn();
-                let nonLosingMoves = 0;
-                
-                for (const move of legalMoves) {
-                    const tempChess = new Chess(fen);
-                    tempChess.move(move.san);
-                    
-                    // If opponent can checkmate next move, this move loses
-                    if (tempChess.in_checkmate()) {
-                        continue; // This move loses
-                    }
-                    
-                    // Get evaluation after this move
-                    const evalAfter = await this.getQuickEvaluation(tempChess.fen());
-                    
-                    // If eval is not terrible (>-1000), it's a reasonable move
-                    const isWhiteTurn = playerColor === 'w';
-                    const evalForPlayer = isWhiteTurn ? evalAfter : -evalAfter;
-                    
-                    if (evalAfter > -1000) {
-                        nonLosingMoves++;
-                    }
-                }
-                
-                // If only one move doesn't lose immediately, it's forced
-                if (nonLosingMoves === 1) {
-                    return true;
-                }
-            }
-            
-            // Check if the player is losing significant material no matter what
-            // Get current evaluation
-            const evalBefore = await this.getQuickEvaluation(fen);
-            
-            let reasonableMoves = 0;
-            const playerColor = chess.turn();
-            
-            for (const move of legalMoves) {
-                const tempChess = new Chess(fen);
-                tempChess.move(move.san);
-                
-                // Get evaluation after this move
-                const evalAfter = await this.getQuickEvaluation(tempChess.fen());
-                const isWhiteTurn = playerColor === 'w';
-                let centipawnLoss;
-                
-                if (isWhiteTurn) {
-                    centipawnLoss = Math.max(0, evalBefore - evalAfter);
-                } else {
-                    centipawnLoss = Math.max(0, evalAfter - evalBefore);
-                }
-                
-                // If centipawn loss is reasonable (< 300), it's a reasonable move
-                if (centipawnLoss < 300) {
-                    reasonableMoves++;
-                }
-            }
-            
-            // If only one reasonable move, it's practically forced
-            if (reasonableMoves === 1 && legalMoves.length > 1) {
-                return true;
-            }
-            
-            return false;
+            return new Chess(fen).moves().length === 1;
         } catch (error) {
-            // If we can't determine, assume not forced
             return false;
         }
     }
-    
     /**
      * Create a temporary engine (NNUE with Worker fallback), run an evaluation,
      * resolve with the centipawn score, then destroy the engine.
@@ -5466,6 +5403,21 @@ class ChessGame {
         if (this.ratingData.moveCount < 3) {
             return null;
         }
+        if (this.ratingData.ratingUnavailable) {
+            return {
+                noRating: true,
+                accuracy: this.ratingData.accuracy,
+                totalMoves: this.ratingData.moveCount,
+                analysed: this.ratingData.analysedMoves,
+                best: this.ratingData.bestMoves || 0,
+                good: this.ratingData.goodMoves || 0,
+                inacc: this.ratingData.inaccuracies || 0,
+                mistakes: this.ratingData.mistakes || 0,
+                blunders: this.ratingData.blunders || 0,
+                result: this.ratingData.result === 'win' ? '✅ You won!'
+                    : this.ratingData.result === 'loss' ? '❌ You lost' : '🤝 Draw'
+            };
+        }
         
         const elo = this.ratingData.estimatedELO || this.ratingData.baseElo || 1200;
         const result = this.ratingData.result;
@@ -5527,7 +5479,11 @@ class ChessGame {
         
         return {
             elo: Math.round(elo),
-            eloRange: `${Math.round(elo - 100)}-${Math.round(elo + 100)}`,
+            eloRange: this.ratingData.ratingLow && this.ratingData.ratingHigh
+                ? `${this.ratingData.ratingLow}-${this.ratingData.ratingHigh}`
+                : `${Math.round(elo - 100)}-${Math.round(elo + 100)}`,
+            games: this.ratingData.ratingGames || 1,
+            provisional: !!this.ratingData.ratingProvisional,
             level: level,
             levelEmoji: levelEmoji,
             description: description,
@@ -5545,12 +5501,40 @@ class ChessGame {
             return;
         }
         const ratingResult = document.getElementById('ratingResult');
+        if (result.noRating) {
+            ratingResult.innerHTML = `
+                <div style="text-align: center; margin-bottom: 20px;">
+                    <div style="font-size: 48px; margin-bottom: 10px;">📊</div>
+                    <div style="font-size: 20px; color: #4CAF50; font-weight: bold; margin-bottom: 8px;">
+                        Game analysed — ${result.accuracy}% accuracy
+                    </div>
+                    <div style="font-size: 16px; color: #aaa; margin-bottom: 12px;">${result.result}</div>
+                    <div style="font-size: 13px; color: #888; line-height: 1.5;">
+                        ${result.totalMoves} moves played, ${result.analysed} scored against the engine.<br>
+                        No rating is shown, because a single game cannot measure a rating
+                        accurately enough to be trusted.
+                    </div>
+                </div>
+                <div style="background: rgba(255,255,255,0.05); padding: 15px; border-radius: 8px;">
+                    <div style="color: #fff; font-size: 14px; margin: 4px 0;">⭐ Best: ${result.best}</div>
+                    <div style="color: #fff; font-size: 14px; margin: 4px 0;">👍 Good: ${result.good}</div>
+                    <div style="color: #fff; font-size: 14px; margin: 4px 0;">⚡ Inaccuracies: ${result.inacc}</div>
+                    <div style="color: #fff; font-size: 14px; margin: 4px 0;">⚠️ Mistakes: ${result.mistakes}</div>
+                    <div style="color: #ff6b6b; font-size: 14px; margin: 4px 0;">❌ Blunders: ${result.blunders}</div>
+                </div>`;
+            return;
+        }
         ratingResult.innerHTML = `
             <div style="text-align: center; margin-bottom: 20px;">
                 <div style="font-size: 48px; margin-bottom: 10px;">${result.levelEmoji}</div>
                 <div style="font-size: 24px; color: #4CAF50; font-weight: bold; margin-bottom: 5px;">${result.level}</div>
                 <div style="font-size: 42px; color: #fff; font-weight: bold; margin: 15px 0; text-shadow: 0 0 20px rgba(76, 175, 80, 0.5);">ELO: ${result.elo}</div>
                 <div style="font-size: 16px; color: #aaa; margin-bottom: 10px;">Estimated Range: ${result.eloRange}</div>
+                <div style="font-size: 13px; color: #888; margin-bottom: 10px;">
+                    ${result.provisional
+                        ? `Provisional — based on ${result.games} game${result.games === 1 ? '' : 's'}. Play 3+ games to tighten this.`
+                        : `Based on your last ${result.games} games`}
+                </div>
                 <div style="font-size: 18px; color: #fff; margin-bottom: 10px;">${result.result}</div>
             </div>
             
@@ -5694,12 +5678,18 @@ class ChessGame {
         this.movesList.scrollTop = this.movesList.scrollHeight;
     }
 
-    // Check if 6 months have passed since last Tester reminder
+    // Offer The Tester at most monthly, and only to players who have already
+    // played and seen a reminder before — never on a first visit, never mid-game.
     checkTesterReminder() {
-        const now = new Date();
-        const sixMonthsInMillis = 6 * 30 * 24 * 60 * 60 * 1000; // Approximately 6 months
-        
-        if (!this.lastTesterReminder || (now - new Date(this.lastTesterReminder)) > sixMonthsInMillis) {
+        if (this.gameStarted) return;
+        if (safeStorage.getInt('gamesPlayed', 0) < 1) return;
+        if (!this.lastTesterReminder) return;
+
+        const last = new Date(this.lastTesterReminder);
+        if (isNaN(last.getTime())) return;
+
+        const thirtyDays = 30 * 24 * 60 * 60 * 1000;
+        if (Date.now() - last.getTime() > thirtyDays) {
             this.showTesterReminderPopup();
         }
     }
@@ -5710,9 +5700,14 @@ class ChessGame {
         popup.id = 'testerReminderPopup';
         popup.className = 'tester-reminder-overlay';
         
-        const testerELO = this.estimatedTesterELO;
         const userELO = this.userCurrentELO;
-        const boostedELO = Math.round((testerELO - userELO) / 2 + userELO);
+        const hasEstimate = safeStorage.get('testerEstimatedELO', null) !== null;
+        const lastReminder = new Date(this.lastTesterReminder);
+        const months = isNaN(lastReminder.getTime()) ? 0
+            : Math.max(1, Math.round((Date.now() - lastReminder.getTime()) / (30 * 24 * 60 * 60 * 1000)));
+        const sinceText = months > 0
+            ? `It's been ${months} month${months === 1 ? '' : 's'} since your last rating check.`
+            : 'Time for a fresh rating check.';
         
         // Get display name from localStorage or fallback
         const username = safeStorage.get('displayName') ||
@@ -5723,13 +5718,13 @@ class ChessGame {
         popup.innerHTML = `
             <div class="tester-reminder-content">
                 <h2 style="color: #e94560; margin-bottom: 20px; font-size: 28px;">🧪 The Tester Wants to Challenge You, ${username}!</h2>
-                <p style="color: #fff; font-size: 16px; margin-bottom: 15px;">It's been 6 months since your last rating check.</p>
+                <p style="color: #fff; font-size: 16px; margin-bottom: 15px;">${sinceText}</p>
                 <div style="background: rgba(255,255,255,0.1); padding: 20px; border-radius: 10px; margin: 20px 0;">
-                    <p style="color: #4CAF50; font-size: 18px; margin: 10px 0;">The Tester's ELO: <strong>${testerELO}</strong></p>
-                    <p style="color: #2196F3; font-size: 18px; margin: 10px 0;">${username}'s Current ELO: <strong>${userELO}</strong></p>
-                    <p style="color: #FFD700; font-size: 20px; margin: 15px 0; font-weight: bold;">Potential Boost: ${boostedELO} ELO</p>
+                    <p style="color: #4CAF50; font-size: 18px; margin: 10px 0;">Measured from your moves, not from the result</p>
+                    <p style="color: #2196F3; font-size: 18px; margin: 10px 0;">${hasEstimate ? username + "'s last estimate: <strong>~" + userELO + '</strong>' : 'No rating measured yet'}</p>
+                    <p style="color: #FFD700; font-size: 20px; margin: 15px 0; font-weight: bold;">${hasEstimate ? 'Your games are averaged into a confidence band' : 'Your first test takes one game'}</p>
                 </div>
-                <p style="color: #aaa; font-size: 14px; margin-bottom: 25px;">Play against The Tester to get your new rating estimate and potential ELO boost!</p>
+                <p style="color: #aaa; font-size: 14px; margin-bottom: 25px;">Play The Tester for an updated estimate.</p>
                 <div style="display: flex; gap: 15px; justify-content: center;">
                     <button id="acceptTesterBtn" style="padding: 15px 30px; background: linear-gradient(135deg, #e94560, #c23152); border: none; border-radius: 8px; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;">Accept Challenge</button>
                     <button id="dismissTesterBtn" style="padding: 15px 30px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.3); border-radius: 8px; color: #fff; font-size: 16px; cursor: pointer;">Maybe Later</button>
@@ -5767,47 +5762,23 @@ class ChessGame {
         const popup = document.getElementById('testerReminderPopup');
         if (popup) popup.remove();
         
-        // Set reminder for 1 month from now (so it doesn't annoy too much)
-        const oneMonthLater = new Date();
-        oneMonthLater.setMonth(oneMonthLater.getMonth() + 1);
-        safeStorage.set('lastTesterReminder', oneMonthLater.toISOString());
+        this.lastTesterReminder = new Date().toISOString();
+        safeStorage.set('lastTesterReminder', this.lastTesterReminder);
     }
     
     // Calculate ELO boost after playing The Tester
-    calculateELOBoost(testerEstimatedELO) {
-        const userELO = this.userCurrentELO;
-        const boostedELO = Math.round((testerEstimatedELO - userELO) / 2 + userELO);
-        
-        // Only boost if the estimated ELO is higher
-        if (testerEstimatedELO > userELO) {
-            this.userCurrentELO = boostedELO;
-            safeStorage.set('userELO', boostedELO);
-            safeStorage.set('testerEstimatedELO', testerEstimatedELO);
-            
-            // Update sidebar ELO display
-            const sidebarELO = document.getElementById('sidebarELO');
-            if (sidebarELO) {
-                sidebarELO.textContent = `Rating: ${boostedELO}`;
-            }
-            
-            // Show boost notification
-            setTimeout(() => {
-                alert(`🎉 ELO Boost Applied!\n\nYour new ELO: ${boostedELO}\n(Previous: ${userELO})\n\nThe Tester estimated your skill at ${testerEstimatedELO}, so you received a boost of ${boostedELO - userELO} points!`);
-            }, 500);
-        } else {
-            // No boost needed - your ELO is already higher than the estimate
-            safeStorage.set('testerEstimatedELO', testerEstimatedELO);
-            
-            // Update sidebar ELO display
-            const sidebarELO = document.getElementById('sidebarELO');
-            if (sidebarELO) {
-                sidebarELO.textContent = `Rating: ${userELO}`;
-            }
-            
-            setTimeout(() => {
-                alert(`The Tester estimated your ELO at ${testerEstimatedELO}.\n\nYour current ELO (${userELO}) is already higher, so no boost is applied.\n\nKeep playing to improve! 💪`);
-            }, 500);
-        }
+    /** Record a measured estimate as the player's rating — in both directions,
+     *  with no "boost". Move quality is the measurement; vanity inflation is not. */
+    applyMeasuredRating(measuredELO) {
+        if (!measuredELO || measuredELO < 200) return;
+        this.userCurrentELO = Math.round(measuredELO);
+        safeStorage.set('userELO', this.userCurrentELO);
+        safeStorage.set('testerEstimatedELO', this.userCurrentELO);
+
+        const sidebarELO = document.getElementById('sidebarELO');
+        if (sidebarELO) sidebarELO.textContent = `Rating: ${this.userCurrentELO}`;
+        const ratingEl = document.querySelector('.player-info.bottom .rating');
+        if (ratingEl) ratingEl.textContent = 'ELO: ' + this.userCurrentELO;
     }
 
     updateStatus() {
@@ -5892,9 +5863,6 @@ class ChessGame {
         // Stop the timer when game ends
         this.stopTimer();
         
-        // Stop background music when game ends
-        this.stopMusic();
-        
         // Clear turn indicator
         this.updateTurnIndicator();
         
@@ -5965,7 +5933,15 @@ class ChessGame {
         if (this.selectedBot === 'tester') {
             try {
                 await this.analyzeAllMoves();
+                if (this.ratingData.analysisFailed === 'bridge') {
+                    alert('The Tester needs the analysis engine running.\n\nRun start-engines.sh in the Chess folder, then reload the page.');
+                    return;
+                }
                 // Check if we have enough data
+                if (this.ratingData.ratingUnavailable) {
+                    setTimeout(() => this.showRatingModal(), 1000);
+                    return;
+                }
                 if (!this.ratingData.estimatedELO) {
                     console.error('❌ No ELO estimated!');
                     alert('Unable to calculate ELO. Please play more moves.');
@@ -5976,10 +5952,10 @@ class ChessGame {
                 setTimeout(() => {
                     this.showRatingModal();
                     
-                    // After showing rating, calculate ELO boost
+                    // Apply the measured rating after the modal is up
                     const estimatedELO = this.ratingData.estimatedELO || 1200;
                     setTimeout(() => {
-                        this.calculateELOBoost(estimatedELO);
+                        this.applyMeasuredRating(estimatedELO);
                     }, 2000);
                 }, 1000);
             } catch (error) {
@@ -6201,7 +6177,6 @@ class ChessGame {
         if (closeGameOverBtn) {
             closeGameOverBtn.addEventListener('click', () => {
                 this.showSections([], ['gameOverModal']);
-                this.startMenuMusic();
             });
         }
         document.getElementById('reviewGame').addEventListener('click', () => {
@@ -6642,7 +6617,6 @@ class ChessGame {
         };
         
         window.showHomeSection = () => {
-            if (window.chessGame) window.chessGame.startMenuMusic();
             const homeSection = document.getElementById('homeSection');
             if (homeSection) homeSection.style.display = 'block';
             // Hide game content
@@ -6747,7 +6721,6 @@ class ChessGame {
         };
         
         window.showQuickMatch = () => {
-            if (window.chessGame) window.chessGame.startMenuMusic();
             // Hide home section
             const homeSection = document.getElementById('homeSection');
             if (homeSection) homeSection.style.display = 'none';
@@ -6790,7 +6763,6 @@ class ChessGame {
         };
 
         window.showPlaySection = () => {
-            if (window.chessGame) window.chessGame.startMenuMusic();
             const isMobile = window.innerWidth <= 768;
             // Hide home section
             const homeSection = document.getElementById('homeSection');
@@ -6824,8 +6796,8 @@ class ChessGame {
         };
         
         window.closePlaySection = () => {
-            const isMobile = window.innerWidth <= 768;
-            document.getElementById('playSection').style.display = 'none';
+            const playSectionEl = document.getElementById('playSection');
+            if (playSectionEl) playSectionEl.style.display = 'none';
             // Hide Chess.com-style right sidebar when closing Boss Battle
             const chessSidebar = document.getElementById('chessSidebar');
             if (chessSidebar) {
@@ -6845,13 +6817,12 @@ class ChessGame {
             if (gambitOverlay) gambitOverlay.style.display = 'none';
             _gambitDeclinedThisMove = false;
             // Close submenu
-            document.getElementById('playSubmenu').style.display = 'none';
-            document.getElementById('playArrow').style.transform = 'rotate(0deg)';
-            document.getElementById('menuPlay').style.background = 'rgba(255, 255, 255, 0.08)';
-            // Reset board state so next game starts fresh (no highlights, no stale state)
-            if (window.chessGame) {
-                window.chessGame.resetGame();
-            }
+            const submenu = document.getElementById('playSubmenu');
+            if (submenu) submenu.style.display = 'none';
+            const playArrow = document.getElementById('playArrow');
+            if (playArrow) playArrow.style.transform = 'rotate(0deg)';
+            const menuPlay = document.getElementById('menuPlay');
+            if (menuPlay) menuPlay.style.background = 'rgba(255, 255, 255, 0.08)';
             // Restore bot sections for next Boss Battle open
             const botSection = document.getElementById('sidebarBotSection');
             if (botSection) botSection.style.display = '';
@@ -6870,7 +6841,6 @@ class ChessGame {
         };
         
         window.showPracticeSection = () => {
-            if (window.chessGame) window.chessGame.startMenuMusic();
             // Hide learn section if open
             const learnSection = document.getElementById('learnSection');
             if (learnSection) learnSection.style.display = 'none';
@@ -6895,7 +6865,6 @@ class ChessGame {
         };
         
         window.showLearnSection = () => {
-            if (window.chessGame) window.chessGame.startMenuMusic();
             // Hide other sections first to prevent overlaps
             const practiceSection = document.getElementById('practiceSection');
             if (practiceSection) practiceSection.style.display = 'none';
@@ -10933,7 +10902,7 @@ window.addEventListener('load', () => {
         // Load saved board and piece preferences immediately
         chessGame.loadPreferences();
         
-        // Check for Tester reminder (every 6 months)
+        // Check for Tester reminder (monthly, only for returning players)
         chessGame.checkTesterReminder();
         
 

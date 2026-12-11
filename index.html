@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' cdn.jsdelivr.net www.gstatic.com blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://chess-for-school-default-rtdb.firebaseio.com wss://chess-for-school-default-rtdb.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.chess.com https://tablebase.lichess.ovh ws://localhost:9001 ws://localhost:9002 ws://localhost:9003;">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' cdn.jsdelivr.net www.gstatic.com blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://chess-for-school-default-rtdb.firebaseio.com wss://chess-for-school-default-rtdb.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.chess.com https://tablebase.lichess.ovh ws://localhost:9001 ws://localhost:9002 ws://localhost:9003;">
     <title>Chess Game - vs THE ONE ABOVE ALL</title>
     <link rel="stylesheet" href="styles.css">
     <script src="https://cdn.jsdelivr.net/npm/chess.js@0.10.3/chess.min.js"></script>
@@ -14,6 +14,7 @@
 <body>
     <div class="container">
         <div class="game-wrapper">
+            <div class="play-area">
             <div class="player-info top">
                 <div class="avatar bot-avatar" id="botAvatar">🤖</div>
                 <div class="player-details">
@@ -34,7 +35,7 @@
                         <div class="eval-bar-value" id="evalBarValue"></div>
                     </div>
                     <div class="ranks-left" id="ranksLeft"></div>
-                    <div id="chessboard" class="board"></div>
+                    <div id="chessboard" class="board" role="grid" aria-label="Chess board"></div>
                     <div class="files-bottom" id="filesBottom"></div>
                 </div>
             </div>
@@ -52,12 +53,142 @@
                 <!-- Captured pieces by bot (player's lost pieces) -->
                 <div id="capturedByBot" class="captured-pieces"></div>
             </div>
-        </div>
-        
-        <!-- Chess.com-style Backdrop Overlay -->
-        <div id="chessSidebarBackdrop" class="chess-sidebar-backdrop" onclick="closePlaySection()"></div>
+            <div class="game-toolbar">
+                <button id="navFirst" class="toolbar-btn" title="Go to start (Home)" aria-label="Go to start (Home)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 19 2 12 11 5 11 19"/><polygon points="22 19 13 12 22 5 22 19"/></svg>
+                </button>
+                <button id="navPrev" class="toolbar-btn" title="Previous move (←)" aria-label="Previous move (←)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                </button>
+                <button id="navNext" class="toolbar-btn" title="Next move (→)" aria-label="Next move (→)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                </button>
+                <button id="navLast" class="toolbar-btn" title="Go to end (End)" aria-label="Go to end (End)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></svg>
+                </button>
+                <span style="color: rgba(255,255,255,0.15); margin: 0 2px;">|</span>
+                <button id="newGame" class="toolbar-btn" title="New Game (N)" aria-label="New Game (N)">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20"/><path d="M2 12h20"/></svg>
+                </button>
+                <button id="undoBtn" class="toolbar-btn" title="Undo (U)" aria-label="Undo (U)">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.5 22a9 9 0 1 0 2.1-12.7L1 10"/></svg>
+                </button>
+                <button id="flipBoardBtn" class="toolbar-btn" title="Flip Board (F)" aria-label="Flip Board (F)">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                </button>
+                <button id="resignBtn" class="toolbar-btn toolbar-btn-resign" title="Resign (R)" aria-label="Resign (R)">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+                <button id="drawBtn" class="toolbar-btn" title="Offer Draw" aria-label="Offer Draw" style="display: none;">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+                </button>
+                <button id="analyzeBtn" class="toolbar-btn" title="Analyze Game" aria-label="Analyze Game">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                </button>
+            </div>
+            <div class="controls keyboard-hint">
+                <small>⌨️ N &middot; U &middot; F &middot; R</small>
+            </div>
+            <div id="gameReviewPanel" class="game-review-panel" style="display: none;">
+                <div class="game-review-header">
+                    <div class="game-review-header-top">
+                        <h3>Game Analysis</h3>
+                        <div class="game-review-actions">
+                            <button class="review-action-btn" title="Back" aria-label="Back">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                            </button>
+                            <button class="review-action-btn" title="Refresh" aria-label="Refresh">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.5 15a9 9 0 1 1-2.4-10.8L23 10"/></svg>
+                            </button>
+                            <button class="review-action-btn" title="Settings" aria-label="Settings">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="game-review-tabs">
+                        <button class="review-tab review-tab-active" data-tab="report">Report</button>
+                        <button class="review-tab" data-tab="analysis">Analysis</button>
+                    </div>
+                </div>
+                <div id="reviewChat" class="review-chat" style="display: none;">
+                    <div class="review-avatar">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 1 2.4 4.8c.8.3 1.4 1 1.6 1.9.2.8-.1 1.7-.6 2.4l2.5 2.5a.8.8 0 1 1-1.2 1.2l-2.5-2.5c-.7.5-1.6.8-2.5.6s-1.6-.8-1.9-1.6c-.3-.8-.1-1.7.4-2.3a.8.8 0 0 1 .6-.4 3 3 0 0 1 1.2-3.6A3 3 0 0 1 12 2z"/><path d="M8 18a4 4 0 0 1 8 0"/></svg>
+                    </div>
+                    <div class="review-bubble">
+                        <div class="review-move-line">
+                            <span id="reviewClassificationIcon" class="review-class-icon"></span>
+                            <span id="reviewMoveText" class="review-move-text"></span>
+                            <span id="reviewEval" class="review-eval"></span>
+                        </div>
+                        <div id="reviewDescription" class="review-description"></div>
+                        <div id="reviewSuggestion" class="review-suggestion" style="display: none;"></div>
+                    </div>
+                </div>
+                <div id="reviewSummary" class="review-summary" style="display: none;">
+                    <div class="review-summary-title">Performance</div>
+                    <div id="reviewSummaryStats" class="review-summary-stats"></div>
+                </div>
+                
+                <!-- Rating Breakdown Table -->
+                <div id="reviewRatingTable" class="review-rating-table" style="display: none;">
+                    <table id="ratingTable">
+                        <thead>
+                            <tr><th></th><th id="rtPlayerLabel">You</th><th id="rtBotLabel">Bot</th></tr>
+                        </thead>
+                        <tbody id="ratingTableBody"></tbody>
+                    </table>
+                </div>
 
-        <!-- Gambit Accept/Decline Overlay -->
+                <!-- Accuracies Section -->
+                <div id="reviewAccuracies" class="review-accuracies" style="display: none;">
+                    <div class="accuracies-title">Accuracy</div>
+                    <div id="accuraciesContent"></div>
+                </div>
+                
+                <!-- Evaluation Graph -->
+                <div id="evalGraph" class="eval-graph" style="display: none;">
+                    <canvas id="evalCanvas" width="300" height="80"></canvas>
+                </div>
+                
+                <!-- Navigation Controls -->
+                <div id="navControls" class="nav-controls" style="display: none;">
+                    <button id="navFirstReview" class="nav-btn" title="Go to start" aria-label="Go to start">⏮</button>
+                    <button id="navPrevReview" class="nav-btn" title="Previous move" aria-label="Previous move">◀</button>
+                    <button id="navPlay" class="nav-btn" title="Auto-play" aria-label="Auto-play">▶</button>
+                    <button id="navNextReview" class="nav-btn" title="Next move" aria-label="Next move">▶</button>
+                    <button id="navLastReview" class="nav-btn" title="Go to end" aria-label="Go to end">⏭</button>
+                </div>
+            </div>
+            </div>
+            <aside class="game-rail">
+        <div class="game-status-card">
+            <div class="game-status">
+                <h2 id="status" role="status" aria-live="polite">Configure your game to start</h2>
+                <div id="openingDisplay" style="margin-top: 8px; font-size: 13px; color: #4CAF50; min-height: 20px;"></div>
+            </div>
+        </div>
+            <div class="move-history">
+                <h3 id="moveHistoryTitle">Moves</h3>
+                <div id="analysisStatus" class="analysis-status" style="display: none;">
+                    <span id="analysisStatusIcon">🔍</span>
+                    <span id="analysisStatusText">Analyzing game...</span>
+                    <div class="analysis-spinner"></div>
+                </div>
+                <div id="movesList" class="moves-list" role="log" aria-live="polite" aria-label="Move list"></div>
+            </div>
+            <div class="bot-chat" id="botChatSection" style="display: none;">
+                <div class="chat-header">
+                    <span id="chatBotName">🤖 THE ONE ABOVE ALL</span>
+                </div>
+                <div id="chatMessages" class="chat-messages"></div>
+                <div class="chat-input-container">
+                    <input type="text" id="chatInput" class="chat-input" placeholder="Type a message..." />
+                    <button id="chatSend" class="chat-send-btn">➤</button>
+                </div>
+            </div>
+            </aside>
+        </div>
+        <div id="chessSidebarBackdrop" class="chess-sidebar-backdrop" onclick="closePlaySection()"></div>
         <div id="gambitOverlay" class="gambit-overlay" style="display: none;">
             <div class="gambit-overlay-card">
                 <div class="gambit-overlay-icon">⚔️</div>
@@ -70,20 +201,11 @@
                 </div>
             </div>
         </div>
-
-        <div class="sidebar">
-            <div class="game-status">
-                <h2 id="status">Configure your game to start</h2>
-                <div id="openingDisplay" style="margin-top: 8px; font-size: 13px; color: #4CAF50; min-height: 20px;"></div>
-            </div>
-        </div>
-
-            <!-- Chess.com Style Sidebar -->
             <div id="chessSidebar" style="position: fixed; right: 0; top: 0; bottom: 0; width: 300px; background: rgba(30, 30, 40, 0.92); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); border-left: 1px solid rgba(255, 255, 255, 0.08); padding: 20px; overflow-y: auto; z-index: 1000; box-shadow: -8px 0 40px rgba(0,0,0,0.6); display: flex; flex-direction: column; transition: transform 0.35s cubic-bezier(0.4, 0, 0.2, 1);">
                 <!-- Sidebar Header -->
                 <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 25px; padding-bottom: 15px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);">
                     <div id="sidebarTitle" style="font-size: 18px; font-weight: 700; color: #fff;">♟️ Play Bots</div>
-                    <button id="closeChessSidebar" onclick="closePlaySection()" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); color: rgba(255,255,255,0.7); font-size: 16px; cursor: pointer; padding: 6px 10px; border-radius: 6px; line-height: 1; transition: all 0.2s;" onmouseover="this.style.background='rgba(255,255,255,0.12)';this.style.color='#fff'" onmouseout="this.style.background='rgba(255,255,255,0.06)';this.style.color='rgba(255,255,255,0.7)'">✕</button>
+                    <button id="closeChessSidebar" aria-label="Close panel" onclick="closePlaySection()" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); color: rgba(255,255,255,0.7); font-size: 16px; cursor: pointer; padding: 6px 10px; border-radius: 6px; line-height: 1; transition: all 0.2s;" onmouseover="this.style.background='rgba(255,255,255,0.12)';this.style.color='#fff'" onmouseout="this.style.background='rgba(255,255,255,0.06)';this.style.color='rgba(255,255,255,0.7)'">✕</button>
                 </div>
                 
                 <div id="sidebarBotSection" style="flex: 1; display: flex; flex-direction: column; min-height: 0;">
@@ -191,138 +313,6 @@
                     <div style="color: rgba(255, 255, 255, 0.3); font-size: 11px; text-align: center;">Color is assigned automatically</div>
                 </div>
             </div>
-            
-            <div class="bot-chat" id="botChatSection" style="display: none;">
-                <div class="chat-header">
-                    <span id="chatBotName">🤖 THE ONE ABOVE ALL</span>
-                </div>
-                <div id="chatMessages" class="chat-messages"></div>
-                <div class="chat-input-container">
-                    <input type="text" id="chatInput" class="chat-input" placeholder="Type a message..." />
-                    <button id="chatSend" class="chat-send-btn">➤</button>
-                </div>
-            </div>
-            
-            <div class="move-history">
-                <h3 id="moveHistoryTitle">Moves</h3>
-                <div id="analysisStatus" class="analysis-status" style="display: none;">
-                    <span id="analysisStatusIcon">🔍</span>
-                    <span id="analysisStatusText">Analyzing game...</span>
-                    <div class="analysis-spinner"></div>
-                </div>
-                <div id="movesList" class="moves-list"></div>
-            </div>
-            
-            <!-- Game Controls Toolbar (chess.com style icon row) -->
-            <div class="game-toolbar">
-                <button id="navFirst" class="toolbar-btn" title="Go to start (Home)">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 19 2 12 11 5 11 19"/><polygon points="22 19 13 12 22 5 22 19"/></svg>
-                </button>
-                <button id="navPrev" class="toolbar-btn" title="Previous move (←)">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-                </button>
-                <button id="navNext" class="toolbar-btn" title="Next move (→)">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-                </button>
-                <button id="navLast" class="toolbar-btn" title="Go to end (End)">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></svg>
-                </button>
-                <span style="color: rgba(255,255,255,0.15); margin: 0 2px;">|</span>
-                <button id="newGame" class="toolbar-btn" title="New Game (N)">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20"/><path d="M2 12h20"/></svg>
-                </button>
-                <button id="undoBtn" class="toolbar-btn" title="Undo (U)">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.5 22a9 9 0 1 0 2.1-12.7L1 10"/></svg>
-                </button>
-                <button id="flipBoardBtn" class="toolbar-btn" title="Flip Board (F)">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
-                </button>
-                <button id="resignBtn" class="toolbar-btn toolbar-btn-resign" title="Resign (R)">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                </button>
-                <button id="drawBtn" class="toolbar-btn" title="Offer Draw" style="display: none;">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-                </button>
-                <button id="analyzeBtn" class="toolbar-btn" title="Analyze Game">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-                </button>
-            </div>
-            <div class="controls keyboard-hint">
-                <small>⌨️ N &middot; U &middot; F &middot; R</small>
-            </div>
-            
-            <!-- Game Review Panel (Chess.com style) -->
-            <div id="gameReviewPanel" class="game-review-panel" style="display: none;">
-                <div class="game-review-header">
-                    <div class="game-review-header-top">
-                        <h3>Game Analysis</h3>
-                        <div class="game-review-actions">
-                            <button class="review-action-btn" title="Back">
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
-                            </button>
-                            <button class="review-action-btn" title="Refresh">
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.5 15a9 9 0 1 1-2.4-10.8L23 10"/></svg>
-                            </button>
-                            <button class="review-action-btn" title="Settings">
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-                            </button>
-                        </div>
-                    </div>
-                    <div class="game-review-tabs">
-                        <button class="review-tab review-tab-active" data-tab="report">Report</button>
-                        <button class="review-tab" data-tab="analysis">Analysis</button>
-                    </div>
-                </div>
-                <div id="reviewChat" class="review-chat" style="display: none;">
-                    <div class="review-avatar">
-                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 1 2.4 4.8c.8.3 1.4 1 1.6 1.9.2.8-.1 1.7-.6 2.4l2.5 2.5a.8.8 0 1 1-1.2 1.2l-2.5-2.5c-.7.5-1.6.8-2.5.6s-1.6-.8-1.9-1.6c-.3-.8-.1-1.7.4-2.3a.8.8 0 0 1 .6-.4 3 3 0 0 1 1.2-3.6A3 3 0 0 1 12 2z"/><path d="M8 18a4 4 0 0 1 8 0"/></svg>
-                    </div>
-                    <div class="review-bubble">
-                        <div class="review-move-line">
-                            <span id="reviewClassificationIcon" class="review-class-icon"></span>
-                            <span id="reviewMoveText" class="review-move-text"></span>
-                            <span id="reviewEval" class="review-eval"></span>
-                        </div>
-                        <div id="reviewDescription" class="review-description"></div>
-                        <div id="reviewSuggestion" class="review-suggestion" style="display: none;"></div>
-                    </div>
-                </div>
-                <div id="reviewSummary" class="review-summary" style="display: none;">
-                    <div class="review-summary-title">Performance</div>
-                    <div id="reviewSummaryStats" class="review-summary-stats"></div>
-                </div>
-                
-                <!-- Rating Breakdown Table -->
-                <div id="reviewRatingTable" class="review-rating-table" style="display: none;">
-                    <table id="ratingTable">
-                        <thead>
-                            <tr><th></th><th id="rtPlayerLabel">You</th><th id="rtBotLabel">Bot</th></tr>
-                        </thead>
-                        <tbody id="ratingTableBody"></tbody>
-                    </table>
-                </div>
-
-                <!-- Accuracies Section -->
-                <div id="reviewAccuracies" class="review-accuracies" style="display: none;">
-                    <div class="accuracies-title">Accuracy</div>
-                    <div id="accuraciesContent"></div>
-                </div>
-                
-                <!-- Evaluation Graph -->
-                <div id="evalGraph" class="eval-graph" style="display: none;">
-                    <canvas id="evalCanvas" width="300" height="80"></canvas>
-                </div>
-                
-                <!-- Navigation Controls -->
-                <div id="navControls" class="nav-controls" style="display: none;">
-                    <button id="navFirstReview" class="nav-btn" title="Go to start">⏮</button>
-                    <button id="navPrevReview" class="nav-btn" title="Previous move">◀</button>
-                    <button id="navPlay" class="nav-btn" title="Auto-play">▶</button>
-                    <button id="navNextReview" class="nav-btn" title="Next move">▶</button>
-                    <button id="navLastReview" class="nav-btn" title="Go to end">⏭</button>
-                </div>
-            </div>
-
         </div>
     
     <!-- Pawn Promotion Modal -->
@@ -357,7 +347,7 @@
     
     <div id="gameOverModal" class="modal" style="display: none;">
         <div class="modal-content">
-            <button id="closeGameOver" class="modal-close" title="Close">&times;</button>
+            <button id="closeGameOver" class="modal-close" title="Close" aria-label="Close">&times;</button>
             <h2 id="gameOverTitle">Game Over</h2>
             <p id="gameOverMessage"></p>
             <div id="gameAnalysis"></div>
@@ -1152,10 +1142,10 @@
                 <div style="background: #25252a; border-radius: 10px; padding: 16px; margin-bottom: 16px; border: 1px solid rgba(255,255,255,0.06);">
                     <div style="color: #fff; font-size: 13px; font-weight: 600; margin-bottom: 12px;">Your theme</div>
                     <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;">
-                        <button data-theme="green" onclick="if(window.chessGame)window.chessGame.applyTheme('green')" style="width: 100%; aspect-ratio: 1; background: #769656; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Green">♟</button>
-                        <button data-theme="blue" onclick="if(window.chessGame)window.chessGame.applyTheme('blue')" style="width: 100%; aspect-ratio: 1; background: #5b8cbf; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Blue">♟</button>
-                        <button data-theme="brown" onclick="if(window.chessGame)window.chessGame.applyTheme('brown')" style="width: 100%; aspect-ratio: 1; background: #b58863; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Brown">♟</button>
-                        <button data-theme="gray" onclick="if(window.chessGame)window.chessGame.applyTheme('gray')" style="width: 100%; aspect-ratio: 1; background: #888; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Gray">♟</button>
+                        <button data-theme="green" onclick="if(window.chessGame)window.chessGame.applyTheme('green')" style="width: 100%; aspect-ratio: 1; background: #769656; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Green" aria-label="Green">♟</button>
+                        <button data-theme="blue" onclick="if(window.chessGame)window.chessGame.applyTheme('blue')" style="width: 100%; aspect-ratio: 1; background: #5b8cbf; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Blue" aria-label="Blue">♟</button>
+                        <button data-theme="brown" onclick="if(window.chessGame)window.chessGame.applyTheme('brown')" style="width: 100%; aspect-ratio: 1; background: #b58863; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Brown" aria-label="Brown">♟</button>
+                        <button data-theme="gray" onclick="if(window.chessGame)window.chessGame.applyTheme('gray')" style="width: 100%; aspect-ratio: 1; background: #888; border: 2px solid rgba(255,255,255,0.2); border-radius: 6px; cursor: pointer; font-size: 18px;" title="Gray" aria-label="Gray">♟</button>
                     </div>
                 </div>
                 
@@ -1314,7 +1304,7 @@
                 <div style="display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1;">
                     <div style="display: flex; align-items: center; gap: 6px;">
                         <span id="sidebarUserDisplayName" style="font-weight: 700; font-size: 13px; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></span>
-                        <button onclick="event.stopPropagation(); window.openProfileEditModal();" style="background: none; border: none; color: rgba(255,255,255,0.4); font-size: 12px; cursor: pointer; padding: 2px; border-radius: 3px; line-height: 1;" title="Edit Display Name" onmouseover="this.style.color='#fff'; this.style.background='rgba(255,255,255,0.1)'" onmouseout="this.style.color='rgba(255,255,255,0.4)'; this.style.background='none'">✎</button>
+                        <button onclick="event.stopPropagation(); window.openProfileEditModal();" style="background: none; border: none; color: rgba(255,255,255,0.4); font-size: 12px; cursor: pointer; padding: 2px; border-radius: 3px; line-height: 1;" title="Edit Display Name" aria-label="Edit Display Name" onmouseover="this.style.color='#fff'; this.style.background='rgba(255,255,255,0.1)'" onmouseout="this.style.color='rgba(255,255,255,0.4)'; this.style.background='none'">✎</button>
                     </div>
                     <span id="sidebarELO" style="color: rgba(255,255,255,0.5); font-size: 11px;"></span>
                 </div>
@@ -1322,10 +1312,10 @@
             
             <!-- Action icons — horizontal row below profile, icon-only -->
             <div style="display: flex; justify-content: space-around; padding: 2px 0;">
-                <button id="sidebarFriendsBtn" style="background: none; border: none; color: #4CAF50; font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s; position: relative;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='#4CAF50'" title="Friends" onclick="if(window.chessGame) window.chessGame.showFriendsPage();">👥<span id="sidebarFriendsBadge" style="display: none; position: absolute; top: 0; right: 0; background: #e53935; color: #fff; font-size: 9px; font-weight: 700; border-radius: 8px; min-width: 14px; height: 14px; line-height: 14px; text-align: center; padding: 0 3px;"></span></button>
-                <button id="sidebarMailBtn" style="background: none; border: none; color: rgba(255,255,255,0.35); font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='rgba(255,255,255,0.35)'" title="Messages" onclick="if(window.chessGame) window.chessGame.showProfileStats();">✉️</button>
-                <button id="sidebarNotifBtn" style="background: none; border: none; color: rgba(255,255,255,0.35); font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='rgba(255,255,255,0.35)'" title="Notifications" onclick="if(window.chessGame) window.chessGame.showProfileStats();">🔔</button>
-                <button id="sidebarSettingsBtn" style="background: none; border: none; color: rgba(255,255,255,0.35); font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='rgba(255,255,255,0.35)'" title="Settings" onclick="if(window.chessGame) window.chessGame.toggleProfileDropdown();">⚙️</button>
+                <button id="sidebarFriendsBtn" style="background: none; border: none; color: #4CAF50; font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s; position: relative;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='#4CAF50'" title="Friends" aria-label="Friends" onclick="if(window.chessGame) window.chessGame.showFriendsPage();">👥<span id="sidebarFriendsBadge" style="display: none; position: absolute; top: 0; right: 0; background: #e53935; color: #fff; font-size: 9px; font-weight: 700; border-radius: 8px; min-width: 14px; height: 14px; line-height: 14px; text-align: center; padding: 0 3px;"></span></button>
+                <button id="sidebarMailBtn" style="background: none; border: none; color: rgba(255,255,255,0.35); font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='rgba(255,255,255,0.35)'" title="Messages" aria-label="Messages" onclick="if(window.chessGame) window.chessGame.showProfileStats();">✉️</button>
+                <button id="sidebarNotifBtn" style="background: none; border: none; color: rgba(255,255,255,0.35); font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='rgba(255,255,255,0.35)'" title="Notifications" aria-label="Notifications" onclick="if(window.chessGame) window.chessGame.showProfileStats();">🔔</button>
+                <button id="sidebarSettingsBtn" style="background: none; border: none; color: rgba(255,255,255,0.35); font-size: 18px; cursor: pointer; padding: 6px 10px; border-radius: 6px; transition: all 0.15s;" onmouseover="this.style.background='rgba(255,255,255,0.08)'; this.style.color='#fff'" onmouseout="this.style.background='none'; this.style.color='rgba(255,255,255,0.35)'" title="Settings" aria-label="Settings" onclick="if(window.chessGame) window.chessGame.toggleProfileDropdown();">⚙️</button>
             </div>
         </div>
     </div>
